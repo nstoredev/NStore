@@ -655,9 +655,14 @@ namespace NStore.Core.InMemory
 
             await _networkSimulator.Wait().ConfigureAwait(false);
 
+            _lockSlim.EnterWriteLock();
             try
             {
-                _lockSlim.EnterWriteLock();
+                if (position <= 0)
+                {
+                    throw new InvalidOperationException("Chunk not found");
+                }
+
                 var chunkIndexInGlobalArray = position - 1;
                 if (_lastWrittenPosition < chunkIndexInGlobalArray)
                 {
@@ -710,24 +715,29 @@ namespace NStore.Core.InMemory
                 // remove old
                 _partitions[previousChunk.PartitionId]
                     .Delete(previousChunk.Index, previousChunk.Index);
-
-                await _networkSimulator.Wait().ConfigureAwait(false);
-
-                return chunk;
             }
             finally
             {
                 _lockSlim.ExitWriteLock();
             }
+
+            await _networkSimulator.Wait().ConfigureAwait(false);
+
+            return chunk;
         }
 
         public async Task<IChunk> ReadOneAsync(long position, CancellationToken cancellationToken)
         {
+            await _networkSimulator.Wait().ConfigureAwait(false);
+
+            if (position <= 0)
+            {
+                return null;
+            }
+
+            _lockSlim.EnterReadLock();
             try
             {
-                await _networkSimulator.Wait().ConfigureAwait(false);
-                _lockSlim.EnterReadLock();
-
                 var globalIndex = position - 1;
 
                 if (globalIndex > _lastWrittenPosition)
