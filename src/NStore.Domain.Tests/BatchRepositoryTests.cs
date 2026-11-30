@@ -1478,4 +1478,222 @@ namespace NStore.Domain.Tests
             }
         }
     }
+
+    public class batch_repository_cache_and_tracking_regression_tests : BaseBatchRepositoryTest
+    {
+        private RecordingEnhancedPersistence _recordingPersistence;
+        private readonly AlwaysThrowsNetworkSimulator _networkSimulator = new AlwaysThrowsNetworkSimulator();
+
+        protected override IPersistence CreatePersistence()
+        {
+            var options = new InMemoryPersistenceOptions
+            {
+                NetworkSimulator = _networkSimulator
+            };
+            _recordingPersistence = new RecordingEnhancedPersistence(new InMemoryPersistence(options));
+            return _recordingPersistence;
+        }
+
+        [Fact]
+        public async Task GetManyByIdAsync_with_cached_and_uncached_ids_should_only_query_uncached_and_preserve_uncommitted_state()
+        {
+            await Persistence.AppendAsync("Ticket_A", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+            await Persistence.AppendAsync("Ticket_B", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+
+            var initial = await BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_A" }).ConfigureAwait(false);
+            var ticketA = initial["Ticket_A"];
+            Assert.Equal(1, ticketA.Version);
+
+            // Mutate cached aggregate in memory without saving
+            ticketA.Refund();
+            Assert.True(ticketA.IsDirty);
+
+            _recordingPersistence.RecordedReadRequests.Clear();
+
+            // Mixed cached ("Ticket_A") + uncached ("Ticket_B", duplicated)
+            var mixed = await BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_A", "Ticket_B", "Ticket_B" }).ConfigureAwait(false);
+
+            Assert.Single(_recordingPersistence.RecordedReadRequests);
+            Assert.Equal("Ticket_B", _recordingPersistence.RecordedReadRequests[0].PartitionId);
+            Assert.Same(ticketA, mixed["Ticket_A"]);
+            Assert.True(ticketA.IsDirty);
+            Assert.Single(ticketA.ExposePendingChangesForTestInspection().Events);
+            Assert.Equal(1, mixed["Ticket_B"].Version);
+        }
+
+        [Fact]
+        public async Task GetManyByIdAsync_when_read_fails_should_not_poison_tracking_cache()
+        {
+            await Persistence.AppendAsync("Ticket_1", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+
+            _networkSimulator.ShouldThrow = true;
+            await Assert.ThrowsAsync<RepositoryReadException>(() =>
+                BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" })).ConfigureAwait(false);
+
+            _networkSimulator.ShouldThrow = false;
+            var reloaded = await BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" }).ConfigureAwait(false);
+
+            Assert.True(reloaded["Ticket_1"].IsInitialized);
+            Assert.Equal(1, reloaded["Ticket_1"].Version);
+            Assert.True(reloaded["Ticket_1"].ExposedStateForTest.HasBeenSold);
+        }
+
+        [Fact]
+        public async Task GetManyByIdAsync_when_stale_snapshot_throws_should_not_poison_tracking_cache()
+        {
+            SnapshotBatchStore = new DefaultSnapshotBatchStore(new DefaultSnapshotStore(new InMemoryPersistence(new InMemoryPersistenceOptions())));
+            var snapshotState = new TicketState();
+            await SnapshotBatchStore.AddManyAsync(new Dictionary<string, SnapshotInfo>
+            {
+                ["Ticket_1"] = new SnapshotInfo("Ticket_1", 2, snapshotState, "1")
+            }).ConfigureAwait(false);
+
+            await Assert.ThrowsAsync<StaleSnapshotException>(() =>
+                BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" })).ConfigureAwait(false);
+
+            // Persist event at version 2 so the snapshot is no longer stale
+            await Persistence.AppendAsync("Ticket_1", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+            await Persistence.AppendAsync("Ticket_1", 2, new Changeset(2, new object[] { new TicketSomethingHappened() })).ConfigureAwait(false);
+
+            var reloaded = await BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" }).ConfigureAwait(false);
+
+            Assert.True(reloaded["Ticket_1"].IsInitialized);
+            Assert.Equal(2, reloaded["Ticket_1"].Version);
+        }
+
+        [Fact]
+        public async Task SaveManyAsync_should_evict_from_tracking_cache_on_DuplicatedOperation_and_DuplicatedPosition()
+        {
+            await Persistence.AppendAsync("Ticket_Op", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+            await Persistence.AppendAsync("Ticket_Pos", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+
+            var loaded = await BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_Op", "Ticket_Pos" }).ConfigureAwait(false);
+            var ticketOp = loaded["Ticket_Op"];
+            var ticketPos = loaded["Ticket_Pos"];
+
+            ticketOp.DoSomething();
+            ticketPos.DoSomething();
+
+            _recordingPersistence.AppendBatchOverride = (queue, ct) =>
+            {
+                foreach (var job in queue)
+                {
+                    if (job.PartitionId == "Ticket_Op")
+                    {
+                        job.Failed(WriteJob.WriteResult.DuplicatedOperation);
+                    }
+                    else if (job.PartitionId == "Ticket_Pos")
+                    {
+                        job.Failed(WriteJob.WriteResult.DuplicatedPosition);
+                    }
+                }
+                return Task.CompletedTask;
+            };
+
+            var saveResult = await BatchRepository.SaveManyAsync(new IAggregate[] { ticketOp, ticketPos }, "op_dup").ConfigureAwait(false);
+            Assert.False(saveResult.Success);
+
+            _recordingPersistence.AppendBatchOverride = null;
+
+            var reloaded = await BatchRepository.GetManyByIdAsync<Ticket>(new[] { "Ticket_Op", "Ticket_Pos" }).ConfigureAwait(false);
+            Assert.NotSame(ticketOp, reloaded["Ticket_Op"]);
+            Assert.NotSame(ticketPos, reloaded["Ticket_Pos"]);
+            Assert.False(reloaded["Ticket_Op"].IsDirty);
+            Assert.False(reloaded["Ticket_Pos"].IsDirty);
+            Assert.Equal(1, reloaded["Ticket_Op"].Version);
+            Assert.Equal(1, reloaded["Ticket_Pos"].Version);
+        }
+
+        private sealed class RecordingEnhancedPersistence : IEnhancedPersistence
+        {
+            private readonly InMemoryPersistence _inner;
+
+            public List<PartitionReadRequest> RecordedReadRequests { get; } = new List<PartitionReadRequest>();
+            public Func<WriteJob[], CancellationToken, Task> AppendBatchOverride { get; set; }
+
+            public RecordingEnhancedPersistence(InMemoryPersistence inner)
+            {
+                _inner = inner;
+            }
+
+            public bool SupportsFillers => _inner.SupportsFillers;
+
+            public Task ReadForwardAsync(string partitionId, long fromLowerIndexInclusive, ISubscription subscription, long toUpperIndexInclusive = long.MaxValue, int limit = int.MaxValue, CancellationToken cancellationToken = default)
+                => _inner.ReadForwardAsync(partitionId, fromLowerIndexInclusive, subscription, toUpperIndexInclusive, limit, cancellationToken);
+
+            public Task ReadBackwardAsync(string partitionId, long fromUpperIndexInclusive, ISubscription subscription, long toLowerIndexInclusive = 0, int limit = int.MaxValue, CancellationToken cancellationToken = default)
+                => _inner.ReadBackwardAsync(partitionId, fromUpperIndexInclusive, subscription, toLowerIndexInclusive, limit, cancellationToken);
+
+            public Task<IChunk> ReadSingleBackwardAsync(string partitionId, long fromUpperIndexInclusive = long.MaxValue, CancellationToken cancellationToken = default)
+                => _inner.ReadSingleBackwardAsync(partitionId, fromUpperIndexInclusive, cancellationToken);
+
+            public Task<IChunk> AppendAsync(string partitionId, long index, object payload, string operationId = null, CancellationToken cancellationToken = default)
+                => _inner.AppendAsync(partitionId, index, payload, operationId, cancellationToken);
+
+            public Task<IChunk> ReadByOperationIdAsync(string partitionId, string operationId, CancellationToken cancellationToken = default)
+                => _inner.ReadByOperationIdAsync(partitionId, operationId, cancellationToken);
+
+            public IReadOnlyList<IChunk> ReadForward(string partitionId, long fromLowerIndexInclusive = 0, long toUpperIndexInclusive = long.MaxValue, int limit = int.MaxValue)
+                => _inner.ReadForward(partitionId, fromLowerIndexInclusive, toUpperIndexInclusive, limit);
+
+            public IReadOnlyList<IChunk> ReadBackward(string partitionId, long fromUpperIndexInclusive = long.MaxValue, long toLowerIndexInclusive = 0, int limit = int.MaxValue)
+                => _inner.ReadBackward(partitionId, fromUpperIndexInclusive, toLowerIndexInclusive, limit);
+
+            public IChunk ReadSingleBackward(string partitionId, long fromUpperIndexInclusive = long.MaxValue)
+                => _inner.ReadSingleBackward(partitionId, fromUpperIndexInclusive);
+
+            public IChunk ReadByOperationId(string partitionId, string operationId)
+                => _inner.ReadByOperationId(partitionId, operationId);
+
+            public Task ReadAllByOperationIdAsync(string operationId, ISubscription subscription, CancellationToken cancellationToken = default)
+                => _inner.ReadAllByOperationIdAsync(operationId, subscription, cancellationToken);
+
+            public Task<IChunk> ReplaceOneAsync(long position, string partitionId, long index, object payload, string operationId = null, CancellationToken cancellationToken = default)
+                => _inner.ReplaceOneAsync(position, partitionId, index, payload, operationId, cancellationToken);
+
+            public Task<IChunk> ReadOneAsync(long position, CancellationToken cancellationToken = default)
+                => _inner.ReadOneAsync(position, cancellationToken);
+
+            public Task DeleteAsync(string partitionId, long fromLowerIndexInclusive = 0, long toUpperIndexInclusive = long.MaxValue, CancellationToken cancellationToken = default)
+                => _inner.DeleteAsync(partitionId, fromLowerIndexInclusive, toUpperIndexInclusive, cancellationToken);
+
+            public Task ReadAllAsync(long fromPositionInclusive, ISubscription subscription, int limit = int.MaxValue, CancellationToken cancellationToken = default)
+                => _inner.ReadAllAsync(fromPositionInclusive, subscription, limit, cancellationToken);
+
+            public Task<long> ReadLastPositionAsync(CancellationToken cancellationToken = default)
+                => _inner.ReadLastPositionAsync(cancellationToken);
+
+            public Task AppendBatchAsync(WriteJob[] queue, CancellationToken cancellationToken)
+                => AppendBatchOverride != null ? AppendBatchOverride(queue, cancellationToken) : _inner.AppendBatchAsync(queue, cancellationToken);
+
+            public Task ReadForwardMultiplePartitionsAsync(IEnumerable<string> partitionIds, long fromLowerIndexInclusive, ISubscription subscription, long toUpperIndexInclusive = long.MaxValue, CancellationToken cancellationToken = default)
+                => _inner.ReadForwardMultiplePartitionsAsync(partitionIds, fromLowerIndexInclusive, subscription, toUpperIndexInclusive, cancellationToken);
+
+            public IAsyncEnumerable<IChunk> ReadForwardMultiplePartitionsAsyncEnumerable(IEnumerable<string> partitionIds, long fromLowerIndexInclusive = 0, long toUpperIndexInclusive = long.MaxValue, CancellationToken cancellationToken = default)
+                => _inner.ReadForwardMultiplePartitionsAsyncEnumerable(partitionIds, fromLowerIndexInclusive, toUpperIndexInclusive, cancellationToken);
+
+            public Task ReadForwardMultiplePartitionsWithRangesAsync(IEnumerable<PartitionReadRequest> partitionRequests, ISubscription subscription, CancellationToken cancellationToken = default)
+            {
+                var list = partitionRequests.ToList();
+                RecordedReadRequests.AddRange(list);
+                return _inner.ReadForwardMultiplePartitionsWithRangesAsync(list, subscription, cancellationToken);
+            }
+
+            public IAsyncEnumerable<IChunk> ReadForwardMultiplePartitionsWithRangesAsync(IEnumerable<PartitionReadRequest> partitionRequests, CancellationToken cancellationToken = default)
+            {
+                var list = partitionRequests.ToList();
+                RecordedReadRequests.AddRange(list);
+                return _inner.ReadForwardMultiplePartitionsWithRangesAsync(list, cancellationToken);
+            }
+
+            public Task ReadManyBackwardAsync(IEnumerable<PartitionReadRequest> partitionRequests, ISubscription subscription, CancellationToken cancellationToken = default)
+                => _inner.ReadManyBackwardAsync(partitionRequests, subscription, cancellationToken);
+
+            public IAsyncEnumerable<IChunk> ReadManyBackwardAsync(IEnumerable<PartitionReadRequest> partitionRequests, CancellationToken cancellationToken = default)
+                => _inner.ReadManyBackwardAsync(partitionRequests, cancellationToken);
+
+            public Task<IReadOnlyDictionary<string, IChunk>> ReadLastChunkForPartitionsAsync(IEnumerable<string> partitionIds, CancellationToken cancellationToken = default)
+                => _inner.ReadLastChunkForPartitionsAsync(partitionIds, cancellationToken);
+        }
+    }
 }

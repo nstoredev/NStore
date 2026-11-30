@@ -298,6 +298,41 @@ namespace NStore.Domain.Tests
               Repository.GetByIdAsync<CounterAggregate>("Counter_1")).ConfigureAwait(false);
         }
 
+        [Fact]
+        public async Task repository_should_not_poison_cache_after_read_exception()
+        {
+            await Setup().ConfigureAwait(false);
+
+            networkSimulator.ShouldThrow = true;
+            await Assert.ThrowsAsync<RepositoryReadException>(() =>
+                Repository.GetByIdAsync<CounterAggregate>("Counter_1")).ConfigureAwait(false);
+
+            networkSimulator.ShouldThrow = false;
+            var counter = await Repository.GetByIdAsync<CounterAggregate>("Counter_1").ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(1, counter.Version);
+        }
+
+        [Fact]
+        public async Task repository_should_not_poison_cache_after_stale_snapshot()
+        {
+            _persistence = new InMemoryPersistence(new InMemoryPersistenceOptions());
+            var snapshotStore = new DefaultSnapshotStore(new InMemoryPersistence(new InMemoryPersistenceOptions()));
+            await snapshotStore.AddAsync("Counter_Stale", new SnapshotInfo("Counter_Stale", 1, new CounterAggregateState(), "1")).ConfigureAwait(false);
+            var repo = new Repository(AggregateFactory, Streams, snapshotStore);
+
+            await Assert.ThrowsAsync<StaleSnapshotException>(() =>
+                repo.GetByIdAsync<CounterAggregate>("Counter_Stale")).ConfigureAwait(false);
+
+            await Persistence.AppendAsync("Counter_Stale", 1, new Changeset(1, new object[] { new CounterIncremented() })).ConfigureAwait(false);
+
+            var counter = await repo.GetByIdAsync<CounterAggregate>("Counter_Stale").ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(1, counter.Version);
+        }
+
         AlwaysThrowsNetworkSimulator networkSimulator;
         protected IPersistence CreatePersistence()
         {

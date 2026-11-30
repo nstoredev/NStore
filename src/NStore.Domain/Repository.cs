@@ -74,7 +74,6 @@ namespace NStore.Domain
                 }
             }
 
-            _trackingAggregates.Add(id, aggregate);
             var stream = OpenStream(id);
 
             int readCount = 0;
@@ -104,6 +103,8 @@ namespace NStore.Domain
             {
                 throw new StaleSnapshotException(snapshot.SourceId, snapshot.SourceVersion);
             }
+
+            _trackingAggregates.Add(id, aggregate);
 
             return aggregate;
         }
