@@ -1379,6 +1379,83 @@ namespace NStore.Domain.Tests
         }
     }
 
+    public class batch_repository_append_failure
+    {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task SaveManyAsync_should_reconcile_tracked_aggregates_when_append_throws(bool useParallelBatches)
+        {
+            using var persistence = new FailingBatchPersistence();
+            var repository = new BatchRepository(new DefaultAggregateFactory(), persistence, null);
+            var ids = new[] { "committed-ticket", "rejected-ticket" };
+            var tickets = await repository.GetManyByIdAsync<Ticket>(ids);
+            var committed = tickets[ids[0]];
+            var rejected = tickets[ids[1]];
+            committed.Sale();
+            rejected.Sale();
+
+            var options = useParallelBatches ? new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 2 } : null;
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => repository.SaveManyAsync(new[] { committed, rejected }, "attempt", parallelBatchAppendOptions: options));
+
+            Assert.Same(persistence.AppendFailure, failure);
+            var reloaded = await repository.GetManyByIdAsync<Ticket>(ids);
+            Assert.NotSame(rejected, reloaded[rejected.Id]);
+            Assert.False(reloaded[rejected.Id].ExposedStateForTest.HasBeenSold);
+
+            if (useParallelBatches)
+            {
+                Assert.Same(committed, reloaded[committed.Id]);
+                Assert.Equal(1, committed.Version);
+                Assert.True(committed.ExposePendingChangesForTestInspection().IsEmpty());
+            }
+            else
+            {
+                Assert.NotSame(committed, reloaded[committed.Id]);
+                Assert.False(reloaded[committed.Id].ExposedStateForTest.HasBeenSold);
+            }
+
+            var retry = reloaded[rejected.Id];
+            retry.Sale();
+            var retryResult = await repository.SaveManyAsync(new[] { retry }, "retry");
+            Assert.True(retryResult.Success);
+        }
+
+        private sealed class FailingBatchPersistence : InMemoryPersistence, IEnhancedPersistence
+        {
+            private readonly TaskCompletionSource<bool> _committed =
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public InvalidOperationException AppendFailure { get; } = new InvalidOperationException("Batch append failed");
+
+            public FailingBatchPersistence() : base(new InMemoryPersistenceOptions())
+            {
+            }
+
+            async Task IEnhancedPersistence.AppendBatchAsync(WriteJob[] queue, CancellationToken cancellationToken)
+            {
+                if (queue.Length > 1)
+                {
+                    throw AppendFailure;
+                }
+
+                var job = queue[0];
+                if (job.PartitionId == "rejected-ticket" && job.OperationId == "attempt")
+                {
+                    await _committed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                    throw AppendFailure;
+                }
+
+                await AppendBatchAsync(queue, cancellationToken);
+                if (job.PartitionId == "committed-ticket")
+                {
+                    _committed.SetResult(true);
+                }
+            }
+        }
+    }
+
     public class batch_repository_parallel_append : BaseBatchRepositoryTest
     {
         private static readonly int[] ExpectedSingleBatchSizes = { 10 };

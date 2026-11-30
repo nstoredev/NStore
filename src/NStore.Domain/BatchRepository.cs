@@ -237,7 +237,29 @@ namespace NStore.Domain
                 var writeJobsArray = writeJobs.ToArray();
 
                 // Step 2: Execute batch append
-                await AppendWriteJobsAsync(writeJobsArray, parallelBatchAppendOptions, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await AppendWriteJobsAsync(writeJobsArray, parallelBatchAppendOptions, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // A parallel sub-batch may have committed before another sub-batch failed.
+                    foreach (var job in writeJobsArray)
+                    {
+                        var aggregate = aggregateByPartitionId[job.PartitionId];
+                        if (job.Result == WriteJob.WriteResult.Committed)
+                        {
+                            MarkPersisted(aggregate, job);
+                        }
+                        else
+                        {
+                            _trackingAggregates.TryRemove(aggregate.Id, out _);
+                        }
+                    }
+
+                    throw;
+                }
+
                 var snapshotsToSave = new Dictionary<string, SnapshotInfo>();
 
                 foreach (var job in writeJobsArray)
@@ -247,8 +269,7 @@ namespace NStore.Domain
 
                     if (job.Result == WriteJob.WriteResult.Committed)
                     {
-                        var persister = GetEventSourcedAggregateOrThrow(aggregate);
-                        persister.Persisted(persister.GetChangeSet());
+                        MarkPersisted(aggregate, job);
                         if (_snapshotBatchStore != null && aggregate is ISnapshottable snapshottable)
                         {
                             snapshotsToSave[aggregate.Id] = snapshottable.GetSnapshot();
@@ -294,6 +315,11 @@ namespace NStore.Domain
             {
                 Results = listOfAggregateSaveResult
             };
+        }
+
+        private static void MarkPersisted(IAggregate aggregate, WriteJob job)
+        {
+            GetEventSourcedAggregateOrThrow(aggregate).Persisted((Changeset)job.Payload);
         }
 
         private Task AppendWriteJobsAsync(

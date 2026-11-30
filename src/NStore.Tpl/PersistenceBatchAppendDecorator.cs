@@ -47,7 +47,20 @@ namespace NStore.Tpl
 
             _processor = new ActionBlock<AsyncWriteJob[]>
             (
-                queue => batcher.AppendBatchAsync(queue, CancellationToken.None),
+                async queue =>
+                {
+                    try
+                    {
+                        await batcher.AppendBatchAsync(queue, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        foreach (var job in queue)
+                        {
+                            job.Fault(exception);
+                        }
+                    }
+                },
                 new ExecutionDataflowBlockOptions()
                 {
                     MaxDegreeOfParallelism = Environment.ProcessorCount,

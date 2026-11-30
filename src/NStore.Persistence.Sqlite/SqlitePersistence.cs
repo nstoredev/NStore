@@ -276,6 +276,7 @@ namespace NStore.Persistence.Sqlite
             ThrowIfDisposed();
             var chunks = new SqlChunk[queue.Length];
             var serializedPayloads = new byte[queue.Length][];
+            var duplicateResults = new WriteJob.WriteResult[queue.Length];
             for (var index = 0; index < queue.Length; index++)
             {
                 var x = queue[index];
@@ -328,13 +329,13 @@ namespace NStore.Persistence.Sqlite
                                     {
                                         if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".Index"))
                                         {
-                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedIndex);
+                                            duplicateResults[index] = WriteJob.WriteResult.DuplicatedIndex;
                                             continue;
                                         }
 
                                         if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".OperationId"))
                                         {
-                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedOperation);
+                                            duplicateResults[index] = WriteJob.WriteResult.DuplicatedOperation;
                                             continue;
                                         }
                                     }
@@ -356,9 +357,14 @@ namespace NStore.Persistence.Sqlite
             for (var index = 0; index < queue.Length; index++)
             {
                 var writeJob = queue[index];
-                if (writeJob.Result == WriteJob.WriteResult.None)
+                var duplicateResult = duplicateResults[index];
+                if (duplicateResult == WriteJob.WriteResult.None)
                 {
                     writeJob.Succeeded(chunks[index]);
+                }
+                else
+                {
+                    writeJob.Failed(duplicateResult);
                 }
             }
         }
