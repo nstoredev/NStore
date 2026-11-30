@@ -262,11 +262,6 @@ namespace NStore.Core.InMemory
 
         public IChunk GetByOperationIdSync(string operationId, Func<MemoryChunk, MemoryChunk> clone)
         {
-            if (operationId == null)
-            {
-                return null;
-            }
-
             _lockSlim.EnterReadLock();
             try
             {
@@ -281,11 +276,6 @@ namespace NStore.Core.InMemory
 
         public Task<IChunk> GetByOperationId(string operationId)
         {
-            if (operationId == null)
-            {
-                return Task.FromResult<IChunk>(null);
-            }
-
             MemoryChunk chunk;
             _lockSlim.EnterReadLock();
             try

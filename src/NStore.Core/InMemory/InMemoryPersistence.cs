@@ -805,6 +805,11 @@ namespace NStore.Core.InMemory
             string operationId,
             CancellationToken cancellationToken)
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             await _networkSimulator.Wait().ConfigureAwait(false);
 
             if (!_partitions.TryGetValue(partitionId, out var partition))
@@ -924,6 +929,11 @@ namespace NStore.Core.InMemory
             string partitionId,
             string operationId)
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             if (partitionId == null)
                 throw new ArgumentNullException(nameof(partitionId));
 

@@ -120,14 +120,17 @@ namespace NStore.Core.Tests.InMemory
         [InlineData(true)]
         public async Task ReadByOperationId_WithNullOperationId_ReturnsNullWithoutLeakingReadLock(bool useAsync)
         {
-            using var persistence = new InMemoryPersistence();
+            var simulator = new ToggleThrowingNetworkSimulator();
+            using var persistence = new InMemoryPersistence(simulator);
             await persistence.AppendAsync("p1", 1, "v1", "op1", CancellationToken.None);
 
+            simulator.ShouldThrow = true;
             var found = useAsync
                 ? await persistence.ReadByOperationIdAsync("p1", null, CancellationToken.None)
                 : persistence.ReadByOperationId("p1", null);
             Assert.Null(found);
 
+            simulator.ShouldThrow = false;
             var appendTask = Task.Run(() => persistence.AppendAsync("p1", 2, "v2", "op2", CancellationToken.None));
             Assert.NotNull(await appendTask.WaitAsync(TestTimeout));
         }

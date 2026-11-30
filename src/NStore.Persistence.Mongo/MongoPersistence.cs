@@ -921,6 +921,11 @@ namespace NStore.Persistence.Mongo
         public async Task<IChunk> ReadByOperationIdAsync(string partitionId, string operationId,
             CancellationToken cancellationToken)
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             var filter = Builders<TChunk>.Filter.And(
                 Builders<TChunk>.Filter.Eq(x => x.PartitionId, partitionId),
                 Builders<TChunk>.Filter.Eq(x => x.OperationId, operationId)
@@ -1598,6 +1603,11 @@ If you see too many of this kind of errors, consider disabling UseLocalSequence 
             string operationId
         )
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             var filter = Builders<TChunk>.Filter.And(
                 Builders<TChunk>.Filter.Eq(x => x.PartitionId, partitionId),
                 Builders<TChunk>.Filter.Eq(x => x.OperationId, operationId)
