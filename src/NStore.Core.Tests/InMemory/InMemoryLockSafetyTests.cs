@@ -2,20 +2,30 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using NStore.Core.InMemory;
+using NStore.Core.Persistence;
 using Xunit;
 
 namespace NStore.Core.Tests.InMemory
 {
     public class InMemoryLockSafetyTests
     {
-        private sealed class ThreadSwitchingNetworkSimulator : INetworkSimulator
-        {
-            public Task<long> WaitFast() => Task.Run(() => 0L);
+        private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(5);
 
-            public async Task<long> Wait()
+        private sealed class ControlledNetworkSimulator : INetworkSimulator
+        {
+            private readonly TaskCompletionSource<long> _response =
+                new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _waitsUntilPause;
+
+            public void PauseSecondWait() => Interlocked.Exchange(ref _waitsUntilPause, 2);
+
+            public void ResumeSecondWait() => _response.TrySetResult(0L);
+
+            public Task<long> WaitFast() => Task.FromResult(0L);
+
+            public Task<long> Wait()
             {
-                await Task.Run(() => Thread.Sleep(1)).ConfigureAwait(false);
-                return 0L;
+                return Interlocked.Decrement(ref _waitsUntilPause) == 0 ? _response.Task : WaitFast();
             }
         }
 
@@ -54,29 +64,35 @@ namespace NStore.Core.Tests.InMemory
         [Fact]
         public async Task ReplaceOneAsync_WithThreadSwitchingSimulator_ReleasesWriteLockCleanly()
         {
-            var persistence = new InMemoryPersistence(new ThreadSwitchingNetworkSimulator());
+            var simulator = new ControlledNetworkSimulator();
+            using var persistence = new InMemoryPersistence(simulator);
             var appended = await persistence.AppendAsync("p1", 1, "v1", "op1", CancellationToken.None);
 
-            Exception threadException = null;
+            simulator.PauseSecondWait();
+            var submitted = new TaskCompletionSource<Task<IChunk>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // A dedicated caller thread cannot run the continuation queued by the simulator.
             var thread = new Thread(() =>
-            {
-                try
-                {
-                    persistence.ReplaceOneAsync(appended.Position, "p2", 1, "v2", "op2", CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult();
-                }
-                catch (Exception ex)
-                {
-                    threadException = ex;
-                }
-            });
+                submitted.SetResult(persistence.ReplaceOneAsync(
+                    appended.Position, "p2", 1, "v2", "op2", CancellationToken.None)))
+            { IsBackground = true };
             thread.Start();
-            Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
-            Assert.Null(threadException);
 
-            var second = await persistence.AppendAsync("p1", 2, "v3", "op3", CancellationToken.None);
-            Assert.NotNull(second);
+            Task<IChunk> replacement;
+            try
+            {
+                replacement = await submitted.Task.WaitAsync(TestTimeout);
+                Assert.False(replacement.IsCompleted);
+            }
+            finally
+            {
+                simulator.ResumeSecondWait();
+            }
+
+            var result = await replacement.WaitAsync(TestTimeout);
+            Assert.Equal("v2", result.Payload);
+
+            var second = Task.Run(() => persistence.AppendAsync("p1", 2, "v3", "op3", CancellationToken.None));
+            Assert.NotNull(await second.WaitAsync(TestTimeout));
 
             var replaced = await persistence.ReadOneAsync(appended.Position, CancellationToken.None);
             Assert.NotNull(replaced);
@@ -99,19 +115,21 @@ namespace NStore.Core.Tests.InMemory
             Assert.NotNull(second);
         }
 
-        [Fact]
-        public async Task ReadByOperationIdAsync_WithNullOperationId_ReturnsNullWithoutLeakingReadLock()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ReadByOperationId_WithNullOperationId_ReturnsNullWithoutLeakingReadLock(bool useAsync)
         {
-            var persistence = new InMemoryPersistence();
+            using var persistence = new InMemoryPersistence();
             await persistence.AppendAsync("p1", 1, "v1", "op1", CancellationToken.None);
 
-            var found = await persistence.ReadByOperationIdAsync("p1", null, CancellationToken.None);
+            var found = useAsync
+                ? await persistence.ReadByOperationIdAsync("p1", null, CancellationToken.None)
+                : persistence.ReadByOperationId("p1", null);
             Assert.Null(found);
 
-            var appendTask = persistence.AppendAsync("p1", 2, "v2", "op2", CancellationToken.None);
-            var completed = await Task.WhenAny(appendTask, Task.Delay(TimeSpan.FromSeconds(5)));
-            Assert.Same(appendTask, completed);
-            Assert.NotNull(await appendTask);
+            var appendTask = Task.Run(() => persistence.AppendAsync("p1", 2, "v2", "op2", CancellationToken.None));
+            Assert.NotNull(await appendTask.WaitAsync(TestTimeout));
         }
 
         [Theory]
