@@ -70,12 +70,19 @@ jobs:
     - name: Dump SQL Server container logs
       run: docker logs msssql
       
+    - name: Log in to NuGet.org
+      if: ${{ env.PUBLISH_NUGET == 'true' }}
+      id: nuget_login
+      uses: NuGet/login@v1
+      with:
+        user: ${{ secrets.NUGET_USER }}
+
     - name: Run build script (newbuild.ps1)
       shell: pwsh
       env:
         NSTORE_MONGODB: mongodb://localhost/nstore
         NSTORE_MSSQL: Server=localhost,1433;user id=sa;password=sqlPw3$secure;Encrypt=False;TrustServerCertificate=True;
-        NUGET_API_KEY: ${{ env.PUBLISH_NUGET == 'true' && secrets.NUGET_API_KEY || '' }}
+        NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
       run: |
         $publishNuGet = $env:PUBLISH_NUGET -eq 'true'
         ./newbuild.ps1 -nugetPublish $publishNuGet -nugetApiKey $env:NUGET_API_KEY
