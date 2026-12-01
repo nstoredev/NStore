@@ -129,14 +129,15 @@ namespace NStore.Core.Snapshots
         /// </summary>
         /// <param name="snapshots">Dictionary mapping partition IDs to their snapshot information.</param>
         /// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
-        /// <returns>A task representing the asynchronous operation.</returns>
+        /// <returns>A completed task once valid snapshots have been queued, or immediately if there are none.
+        /// Writes may still be pending. Await <see cref="DisposeAsync"/> at shutdown to drain the queue.</returns>
         /// <remarks>
         /// <para>
         /// <strong>Implementation Details:</strong>
         /// </para>
         /// <list type="number">
         /// <item><description>Filters out null or empty snapshots and enqueues them for background processing.</description></item>
-        /// <item><description>Executes <see cref="ISnapshotStore.AddAsync"/> for each snapshot in parallel.</description></item>
+        /// <item><description>The background worker calls <see cref="ISnapshotStore.AddAsync"/> for each snapshot in parallel.</description></item>
         /// <item><description>Ignores individual failures (best-effort semantics).</description></item>
         /// <item><description>Does not throw exceptions for snapshot save failures.</description></item>
         /// </list>
@@ -148,6 +149,8 @@ namespace NStore.Core.Snapshots
         /// </para>
         /// </remarks>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="snapshots"/> is null.</exception>
+        /// <exception cref="OperationCanceledException">Thrown if cancellation is requested before queueing.</exception>
+        /// <exception cref="ObjectDisposedException">Thrown when submitting valid snapshots after disposal has started.</exception>
         public Task AddManyAsync(
             IReadOnlyDictionary<string, SnapshotInfo> snapshots,
             CancellationToken cancellationToken)
