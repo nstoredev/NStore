@@ -95,14 +95,14 @@ namespace NStore.Core.Persistence
 
             public Task CompletedAsync(long indexOrPosition)
             {
-                _logger.LogDebug("Completed({Position})", indexOrPosition);
-
                 if (Processed > 0)
                 {
                     Position = indexOrPosition;
                 }
 
-                return _subscription.CompletedAsync(indexOrPosition);
+                // An empty read can complete at zero even when the poller has a saved checkpoint.
+                _logger.LogDebug("Completed({Position})", Position);
+                return _subscription.CompletedAsync(Position);
             }
 
             public Task StoppedAsync(long indexOrPosition)
