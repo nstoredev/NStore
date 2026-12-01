@@ -741,7 +741,7 @@ namespace NStore.Persistence.Mongo.Tests
                     $"# scenarios={scenarioCount},partitions={partitionCount},warmup_batches={warmupBatches},progress_every_batches={(configuredProgressEveryBatches.HasValue ? configuredProgressEveryBatches.Value.ToString(CultureInfo.InvariantCulture) : "auto")},inter_scenario_delay_s={InterScenarioDelaySeconds}")
                     .ConfigureAwait(false);
                 await writer.WriteLineCoreAsync(
-                    "scenario_name,batch_size,writers,effective_writers,total_chunks,partitions,total_batches,total_elapsed_s,overall_throughput_items_per_sec,median_single_batch_ms,representative_payload_size_bytes,last_degradation_x,worst_degradation_x,scenario_log_file")
+                    "scenario_name,batch_size,writers,effective_writers,total_chunks,partitions,total_batches,total_elapsed_s,overall_throughput_items_per_sec,median_single_batch_ms,representative_payload_size_bytes,last_degradation_x,worst_degradation_x,scenario_log_file,append_call_throughput_items_per_sec")
                     .ConfigureAwait(false);
                 return writer;
             }
@@ -819,7 +819,8 @@ namespace NStore.Persistence.Mongo.Tests
                 double medianSingleBatchMs,
                 double representativePayloadSizeBytes,
                 double lastDegradation,
-                double worstDegradation)
+                double worstDegradation,
+                PerfRunResult extensionResult = null)
             {
                 var line = BuildScenarioSummaryLine(
                     scenario,
@@ -828,6 +829,12 @@ namespace NStore.Persistence.Mongo.Tests
                     representativePayloadSizeBytes,
                     lastDegradation,
                     worstDegradation);
+                if (extensionResult != null)
+                {
+                    line += string.Format(CultureInfo.InvariantCulture,
+                        ",overall_throughput_items_per_sec={0:F0},append_call_throughput_items_per_sec={1:F0}",
+                        extensionResult.OverallThroughputItemsPerSecond, extensionResult.AppendCallThroughputItemsPerSecond);
+                }
                 await WriteLineCoreAsync(line).ConfigureAwait(false);
                 return line;
             }
@@ -847,7 +854,7 @@ namespace NStore.Persistence.Mongo.Tests
             {
                 return string.Format(
                     CultureInfo.InvariantCulture,
-                    "{0},{1},{2},{3},{4},{5},{6},{7:F2},{8:F0},{9:F2},{10:F0},{11:F3},{12:F3},{13}",
+                    "{0},{1},{2},{3},{4},{5},{6},{7:F2},{8:F0},{9:F2},{10:F0},{11:F3},{12:F3},{13},{14:F0}",
                     CsvEscape(result.ScenarioName),
                     result.BatchSize,
                     result.WriterCount,
@@ -861,7 +868,8 @@ namespace NStore.Persistence.Mongo.Tests
                     result.RepresentativePayloadSizeBytes,
                     result.LastDegradation,
                     result.WorstDegradation,
-                    CsvEscape(result.ScenarioLogFile));
+                    CsvEscape(result.ScenarioLogFile),
+                    result.AppendCallThroughputItemsPerSecond);
             }
 
             private static string BuildSuiteSummaryLine(IReadOnlyList<PerfRunResult> runResults)
@@ -965,6 +973,9 @@ namespace NStore.Persistence.Mongo.Tests
             public long TotalBatches { get; set; }
             public double TotalElapsedSeconds { get; set; }
             public double OverallThroughputItemsPerSecond { get; set; }
+            public double? AppendCallElapsedSeconds { get; set; }
+            public double? AppendCallThroughputItemsPerSecond =>
+                AppendCallElapsedSeconds > 0 ? TotalChunks / AppendCallElapsedSeconds : null;
             public double MedianSingleBatchMs { get; set; }
             public double RepresentativePayloadSizeBytes { get; set; }
             public double LastDegradation { get; set; }
