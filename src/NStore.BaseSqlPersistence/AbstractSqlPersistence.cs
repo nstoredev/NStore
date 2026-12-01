@@ -145,7 +145,7 @@ namespace NStore.BaseSqlPersistence
 
                         if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
                         {
-                            await subscription.StoppedAsync(chunk.Position).ConfigureAwait(false);
+                            await subscription.StoppedAsync(indexOrPosition).ConfigureAwait(false);
                             return;
                         }
                     }
@@ -362,7 +362,19 @@ namespace NStore.BaseSqlPersistence
                 limit: limit,
                 descending: descending);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            AbstractSqlContext openedContext;
+            try
+            {
+                openedContext = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Cancellation can arrive before PushToSubscriber has sent the start callback.
+                await CompleteEmptySubscription(start, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            using var context = openedContext;
             using var command = context.CreateCommand(sql);
             context.AddParam(command, "@PartitionId", partitionId);
 

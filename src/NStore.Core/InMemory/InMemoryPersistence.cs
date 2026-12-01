@@ -72,7 +72,7 @@ namespace NStore.Core.InMemory
 
             if (!_partitions.TryGetValue(partitionId, out var partition))
             {
-                return Task.CompletedTask;
+                return _emptyInMemoryPartition.CompleteEmptyReadAsync(fromLowerIndexInclusive, subscription, cancellationToken);
             }
 
             return partition.ReadForward(
@@ -111,9 +111,12 @@ namespace NStore.Core.InMemory
                 }
             }
 
+            var wrapper = new PartitionSubscriptionWrapper(subscription, null);
             foreach (var partition in partitions)
             {
-                await partition.ReadForward(fromLowerIndexInclusive, subscription, toUpperIndexInclusive, Int32.MaxValue, cancellationToken);
+                await partition.ReadForward(fromLowerIndexInclusive, wrapper, toUpperIndexInclusive, Int32.MaxValue, cancellationToken);
+                if (wrapper.ShouldStop)
+                    return;
             }
         }
 
@@ -405,7 +408,7 @@ namespace NStore.Core.InMemory
 
             public async Task<bool> OnNextAsync(IChunk chunk)
             {
-                if (!_seen.Add(chunk.Index))
+                if (_seen != null && !_seen.Add(chunk.Index))
                 {
                     // already seen this index for this partition -> skip but keep reading
                     return true;
@@ -432,6 +435,7 @@ namespace NStore.Core.InMemory
 
             public Task OnErrorAsync(long indexOrPosition, Exception ex)
             {
+                ShouldStop = true;
                 return _inner.OnErrorAsync(indexOrPosition, ex);
             }
         }
@@ -452,7 +456,7 @@ namespace NStore.Core.InMemory
 
             if (!_partitions.TryGetValue(partitionId, out var partition))
             {
-                return Task.CompletedTask;
+                return _emptyInMemoryPartition.CompleteEmptyReadAsync(fromUpperIndexInclusive, subscription, cancellationToken);
             }
 
             return partition.ReadBackward(

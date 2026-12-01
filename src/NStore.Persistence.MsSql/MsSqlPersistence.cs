@@ -120,6 +120,13 @@ namespace NStore.Persistence.MsSql
                 await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
                 await subscription.StoppedAsync(0).ConfigureAwait(false);
             }
+            catch (SqlException ex) when (!pushStarted)
+            {
+                // The database failed before PushToSubscriber could start the read, so it
+                // could not report the failure through the usual subscription callbacks.
+                await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
+                await subscription.OnErrorAsync(0, ex).ConfigureAwait(false);
+            }
         }
 
         public async Task InitAsync(CancellationToken cancellationToken)

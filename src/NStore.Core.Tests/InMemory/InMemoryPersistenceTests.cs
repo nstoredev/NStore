@@ -110,6 +110,57 @@ namespace NStore.Core.Tests.InMemory
             _persistence = new InMemoryPersistence();
         }
 
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        public async Task multiple_partition_read_should_stop_on_processor_failure_and_recover_on_retry(int readMode)
+        {
+            await _persistence.AppendAsync("partition-a", 1, "a1", "op1", CancellationToken.None);
+            await _persistence.AppendAsync("partition-a", 2, "a2", "op2", CancellationToken.None);
+            await _persistence.AppendAsync("partition-b", 1, "b1", "op3", CancellationToken.None);
+            var error = new InvalidOperationException("Processor failed");
+            var fail = true;
+            var processed = 0;
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                processed++;
+                return fail && processed == 1 ? Task.FromException<bool>(error) : Task.FromResult(true);
+            });
+            var requests = new[]
+            {
+                new PartitionReadRequest("partition-a", 1, 1),
+                new PartitionReadRequest("partition-a", 2, 2),
+                new PartitionReadRequest("partition-b", 1, 1)
+            };
+            Task Read()
+            {
+                if (readMode == 0)
+                    return _persistence.ReadForwardMultiplePartitionsAsync(
+                        new[] { "partition-a", "partition-b" }, 1, subscription, long.MaxValue, CancellationToken.None);
+                if (readMode == 1)
+                    return _persistence.ReadForwardMultiplePartitionsWithRangesAsync(requests, subscription, CancellationToken.None);
+                return _persistence.ReadManyBackwardAsync(requests, subscription, CancellationToken.None);
+            }
+
+            await Read();
+
+            Assert.Equal(1, processed);
+            Assert.True(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+            var failedIndex = readMode == 2 ? 2L : 1L;
+            Assert.Equal(failedIndex, subscription.FailedPosition);
+
+            fail = false;
+            processed = 0;
+            await Read();
+
+            Assert.Equal(3, processed);
+            Assert.False(subscription.Failed);
+            Assert.Same(error, subscription.LastError);
+            Assert.Equal(failedIndex, subscription.FailedPosition);
+        }
+
         [Fact]
         public async Task read_multiple_partitions_should_return_only_existing_partitions()
         {
