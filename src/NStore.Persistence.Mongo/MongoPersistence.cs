@@ -811,6 +811,12 @@ namespace NStore.Persistence.Mongo
         public async Task ReadAllAsync(long fromPositionInclusive, ISubscription subscription, int limit,
             CancellationToken cancellationToken)
         {
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var filter = Builders<TChunk>.Filter.Gte(x => x.Position, fromPositionInclusive);
 
             var options = new FindOptions<TChunk>()

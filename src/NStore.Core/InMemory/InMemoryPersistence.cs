@@ -500,26 +500,18 @@ namespace NStore.Core.InMemory
         {
             await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
 
-            int start = (int)Math.Max(fromPositionInclusive - 1, 0);
+            long start = Math.Max(fromPositionInclusive, 1) - 1;
 
             _lockSlim.EnterReadLock();
             int lastWritten = _lastWrittenPosition;
             _lockSlim.ExitReadLock();
 
-            if (start > lastWritten)
+            IEnumerable<MemoryChunk> list = Array.Empty<MemoryChunk>();
+            if (start <= lastWritten && limit > 0)
             {
-                await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
-                return;
+                var toRead = Math.Min(limit, lastWritten - (int)start + 1);
+                list = new ArraySegment<MemoryChunk>(_chunks, (int)start, toRead);
             }
-
-            var toRead = Math.Min(limit, lastWritten - start + 1);
-            if (toRead <= 0)
-            {
-                await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
-                return;
-            }
-
-            IEnumerable<MemoryChunk> list = new ArraySegment<MemoryChunk>(_chunks, start, toRead);
 
             long position = 0;
 
@@ -532,10 +524,9 @@ namespace NStore.Core.InMemory
                         continue;
                     }
 
-                    position = chunk.Position;
-
                     await _networkSimulator.Wait().ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
+                    position = chunk.Position;
 
                     if (!await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false))
                     {
@@ -544,14 +535,8 @@ namespace NStore.Core.InMemory
                     }
                 }
 
-                if (position == 0)
-                {
-                    await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
-                }
-                else
-                {
-                    await subscription.CompletedAsync(position).ConfigureAwait(false);
-                }
+                cancellationToken.ThrowIfCancellationRequested();
+                await subscription.CompletedAsync(position).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {

@@ -163,7 +163,7 @@ namespace NStore.BaseSqlPersistence
             }
         }
 
-        private static async Task CompleteEmptySubscription(
+        protected static async Task CompleteEmptySubscription(
             long start,
             ISubscription subscription,
             CancellationToken cancellationToken)

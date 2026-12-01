@@ -70,11 +70,17 @@ namespace NStore.Persistence.Sqlite
             CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var top = Math.Min(limit, 200);
             var sql = _options.GetReadAllChunksSql(top);
 
             await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
-            var lastPosition = fromPositionInclusive;
+            long lastPosition = 0;
             int readcount = 0;
 
             try

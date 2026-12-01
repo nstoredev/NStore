@@ -84,6 +84,12 @@ namespace NStore.Persistence.MsSql
             int limit,
             CancellationToken cancellationToken)
         {
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             bool pushStarted = false;
             try
             {
@@ -112,7 +118,7 @@ namespace NStore.Persistence.MsSql
                 // invoked. Signal the subscriber with a matching start/stop pair to keep the
                 // callback contract consistent.
                 await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
-                await subscription.StoppedAsync(fromPositionInclusive).ConfigureAwait(false);
+                await subscription.StoppedAsync(0).ConfigureAwait(false);
             }
         }
 
