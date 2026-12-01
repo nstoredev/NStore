@@ -2,19 +2,42 @@
 
 - A duplicate stream index now raises `DuplicateStreamIndexException` during a batch append. Duplicate operation IDs still return `null`. The decorator faults writes left unresolved when a batch finishes.
 - Synchronous disposal of `PersistenceBatchAppendDecorator` waits for accepted writes to drain and propagates shutdown errors. A stalled provider can block disposal indefinitely. To limit the wait, pass a cancellation token to `ShutdownAsync`. Cancellation ends that caller's wait while the shared shutdown continues.
+- SQLite now rolls back failed batch appends and reports the error to callers. An invalid stream index submitted through the batch decorator fails only that append. MongoDB batch retries preserve results for writes that already committed.
+- Repository loads now preserve tracked aggregates and their uncommitted changes. Overlapping reads of an aggregate return the fully loaded instance. Failed or cancelled reads no longer leave partial aggregates in the cache. Batch saves validate parallel options before writing and reconcile tracked state after failures.
+- In-memory persistence now releases locks correctly when simulated I/O fails or switches threads. Looking up a null operation ID returns no chunk.
+- Stopping the poller before its worker starts now signals shutdown completion.
+- Docker and CI tests now use the Azure SQL Database container. NuGet publishing uses trusted publishing.
 
-## 1.2.0
+## 1.4.0
+
+- **Breaking change for custom providers.** `IPersistence` now extends `IPartitionPersistenceSync`. Implement the four synchronous partition reads when upgrading a custom provider. Custom SQL persistence options must also implement `GetContext()` to create a synchronous SQL context.
+- Added synchronous partition reads to the in-memory and SQL providers and forwarded them through the persistence decorators.
+- Fixed MongoDB and SQL forward and backward partition reads with a non-positive limit. They now return no chunks.
+- Updated dependencies, including the MongoDB driver to 3.9.0.
+
+## 1.3.0
 
 - **Breaking (delivery semantics):** `PollingClient` now advances its position only **after** `ISubscription.OnNextAsync` completes successfully. A faulted or cancelled `OnNextAsync` no longer advances the checkpoint, so the chunk is retained and redelivered on the next poll (and after a restart from the last acknowledged position). Previously the position was advanced *before* dispatch, which permanently skipped any chunk whose consumer threw.
 - **Behavioral change to be aware of when upgrading:** consumers that previously threw from `OnNextAsync` had that chunk silently skipped and processing continued; they will now see the chunk retried instead. Delivery is **at least once** — make side effects idempotent using a stable chunk identity. A chunk that always fails will be retried indefinitely (there is no dead-letter/max-retry for consumer failures, unlike the existing five-attempt hole-skip policy), so a permanently failing chunk blocks the projection and re-invokes `OnErrorAsync` each poll.
 - `Subscription.Stop` semantics are unchanged: the current chunk is acknowledged, then polling stops before the next chunk.
 - `ISubscription` documentation updated to describe the acknowledgement contract; `OnErrorAsync` now explicitly states the failed chunk is not acknowledged and durable checkpoints must not be advanced from that callback.
+- Added a Docker harness that runs provider tests against real backends on .NET 6 and .NET 10 and saves per-suite test results.
+
+## 1.2.0
+
+- Added `IPartitionPersistenceSync` and implemented it for MongoDB. Callers can read a partition forward or backward, find the last chunk at or below an index, or look up a chunk by operation ID synchronously.
 
 ## 1.1.0
 
 - Added synchronous Mongo persistence initialization support with `Init()`, plus safer Mongo cleanup via `DropAsync()` when collection drop permissions are limited.
 - Improved cancellation handling across persistence implementations so cancelled subscriptions stop cleanly instead of surfacing errors.
 - Removed LiteDB persistence and related tests/build packaging from the solution.
+
+## 1.0.0
+
+- Improved aggregate validation and failure reporting in `BatchRepository`. Parallel operations preserve cancellation information, and batch appends report failures consistently across target frameworks.
+- Batch snapshot writes are best effort. Snapshot failures are logged and do not fail the aggregate save. Fixed a race during snapshot store disposal.
+- Expanded MongoDB performance tests with configurable write scenarios.
 
 ## 0.21.0
 
