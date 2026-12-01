@@ -94,15 +94,12 @@ namespace NStore.Persistence.Tests
 
             var appendTask = batcher.AppendBatchAsync(jobs, CancellationToken.None);
 
-            var allTasks = jobs.Select(x => x.Task).ToArray();
-            var written = await Task.WhenAll(allTasks);
+            var timeout = System.TimeSpan.FromSeconds(10);
+            Assert.NotNull(await jobs[0].Task.WaitAsync(timeout));
+            await Assert.ThrowsAsync<DuplicateStreamIndexException>(() => jobs[1].Task.WaitAsync(timeout));
+            Assert.NotNull(await jobs[2].Task.WaitAsync(timeout));
+            Assert.Null(await jobs[3].Task.WaitAsync(timeout));
             await appendTask.ConfigureAwait(false);
-
-            Assert.Equal(4, written.Length);
-            Assert.NotNull(written[0]);
-            Assert.Null(written[1]);
-            Assert.NotNull(written[2]);
-            Assert.Null(written[3]);
         }
 
         [Fact(Skip = BatcherSkipReason)]

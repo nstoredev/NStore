@@ -8,19 +8,20 @@ namespace NStore.Tpl
     {
         private readonly TaskCompletionSource<IChunk> _completionSource =
             new TaskCompletionSource<IChunk>(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly bool _deferPositionConflict;
+
+        private readonly bool _batchOwnsCompletion;
 
         public Task<IChunk> Task => _completionSource.Task;
 
         public AsyncWriteJob(string partitionId, long index, object payload, string operationId) :
-            this(partitionId, index, payload, operationId, deferPositionConflict: false)
+            this(partitionId, index, payload, operationId, batchOwnsCompletion: false)
         {
         }
 
-        internal AsyncWriteJob(string partitionId, long index, object payload, string operationId, bool deferPositionConflict) :
+        internal AsyncWriteJob(string partitionId, long index, object payload, string operationId, bool batchOwnsCompletion) :
             base(partitionId, index, payload, operationId)
         {
-            _deferPositionConflict = deferPositionConflict;
+            _batchOwnsCompletion = batchOwnsCompletion;
         }
 
         public override void Succeeded()
@@ -32,23 +33,32 @@ namespace NStore.Tpl
         public override void Failed(WriteResult result)
         {
             base.Failed(result);
-            // A batch may still throw its retry-limit exception after reporting a position conflict.
-            if (result != WriteResult.DuplicatedPosition || !_deferPositionConflict)
+            switch (result)
             {
-                _completionSource.TrySetResult(null);
-            }
-        }
-
-        internal void CompletePositionConflict()
-        {
-            if (Result == WriteResult.DuplicatedPosition)
-            {
-                _completionSource.TrySetResult(null);
+                case WriteResult.None:
+                case WriteResult.DuplicatedPosition:
+                    // Only the decorator can settle an unresolved job when the batch ends.
+                    if (!_batchOwnsCompletion)
+                    {
+                        _completionSource.TrySetResult(null);
+                    }
+                    break;
+                case WriteResult.DuplicatedOperation:
+                    _completionSource.TrySetResult(null);
+                    break;
+                case WriteResult.DuplicatedIndex:
+                    _completionSource.TrySetException(new DuplicateStreamIndexException(PartitionId, Index));
+                    break;
+                default:
+                    _completionSource.TrySetException(new InvalidOperationException(
+                        $"Batch write failed for partition '{PartitionId}' at index {Index}."));
+                    break;
             }
         }
 
         internal void Fault(Exception exception)
         {
+            base.Failed(WriteResult.Failed);
             _completionSource.TrySetException(exception);
         }
     }
