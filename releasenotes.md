@@ -42,6 +42,15 @@
 - Batch snapshot writes are best effort. Snapshot failures are logged and do not fail the aggregate save. Fixed a race during snapshot store disposal.
 - Expanded MongoDB performance tests with configurable write scenarios.
 
+### Migrating custom snapshot stores from 0.21.0 to 1.0.0
+
+`ISnapshotBatchStore` now extends `IAsyncDisposable`. If you implemented the 0.21.0 interface, add `DisposeAsync()` and recompile your store against 1.0.0.
+
+- **Store with a write queue.** Use the same synchronization for enqueue and shutdown. In `DisposeAsync()`, stop accepting new batches, signal the worker to drain all previously accepted batches, and `await` the worker. Release the queue's synchronization resources after the worker exits. Snapshot writes are best effort: draining waits for the write attempts to finish.
+- **Store without a write queue.** If `AddManyAsync` already awaits the writes and the store owns no resources that need disposal, return a completed `ValueTask` with `public ValueTask DisposeAsync() => default;`. If the store owns resources, release them in `DisposeAsync()` and await any asynchronous cleanup.
+
+The component that owns the store should use `await using` or await `DisposeAsync()` at shutdown. `BatchRepository` receives the store from its caller and leaves its lifetime to that owner.
+
 ## 0.21.0
 
 - Introduced BatchRepository for batch operations.
