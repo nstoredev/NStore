@@ -1,4 +1,5 @@
-﻿using System.Threading.Tasks;
+﻿using System;
+using System.Threading.Tasks;
 using NStore.Core.Persistence;
 
 namespace NStore.Tpl
@@ -6,7 +7,7 @@ namespace NStore.Tpl
     public class AsyncWriteJob : WriteJob
     {
         private readonly TaskCompletionSource<IChunk> _completionSource =
-            new TaskCompletionSource<IChunk>();
+            new TaskCompletionSource<IChunk>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<IChunk> Task => _completionSource.Task;
 
@@ -25,6 +26,11 @@ namespace NStore.Tpl
         {
             base.Failed(result);
             this._completionSource.SetResult(null);
+        }
+
+        internal void Fault(Exception exception)
+        {
+            _completionSource.TrySetException(exception);
         }
     }
 }

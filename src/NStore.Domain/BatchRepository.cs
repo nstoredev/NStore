@@ -221,6 +221,8 @@ namespace NStore.Domain
             ParallelBatchAppendOptions parallelBatchAppendOptions = null,
             CancellationToken cancellationToken = default)
         {
+            ValidateParallelBatchAppendOptions(parallelBatchAppendOptions);
+
             if (!aggregates.Any())
             {
                 return BatchSaveResult.Empty;
@@ -237,7 +239,29 @@ namespace NStore.Domain
                 var writeJobsArray = writeJobs.ToArray();
 
                 // Step 2: Execute batch append
-                await AppendWriteJobsAsync(writeJobsArray, parallelBatchAppendOptions, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await AppendWriteJobsAsync(writeJobsArray, parallelBatchAppendOptions, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // A parallel sub-batch may have committed before another sub-batch failed.
+                    foreach (var job in writeJobsArray)
+                    {
+                        var aggregate = aggregateByPartitionId[job.PartitionId];
+                        if (job.Result == WriteJob.WriteResult.Committed)
+                        {
+                            MarkPersisted(aggregate, job);
+                        }
+                        else
+                        {
+                            _trackingAggregates.TryRemove(aggregate.Id, out _);
+                        }
+                    }
+
+                    throw;
+                }
+
                 var snapshotsToSave = new Dictionary<string, SnapshotInfo>();
 
                 foreach (var job in writeJobsArray)
@@ -247,8 +271,7 @@ namespace NStore.Domain
 
                     if (job.Result == WriteJob.WriteResult.Committed)
                     {
-                        var persister = GetEventSourcedAggregateOrThrow(aggregate);
-                        persister.Persisted(persister.GetChangeSet());
+                        MarkPersisted(aggregate, job);
                         if (_snapshotBatchStore != null && aggregate is ISnapshottable snapshottable)
                         {
                             snapshotsToSave[aggregate.Id] = snapshottable.GetSnapshot();
@@ -296,14 +319,16 @@ namespace NStore.Domain
             };
         }
 
-        private Task AppendWriteJobsAsync(
-            WriteJob[] writeJobs,
-            ParallelBatchAppendOptions options,
-            CancellationToken cancellationToken)
+        private static void MarkPersisted(IAggregate aggregate, WriteJob job)
+        {
+            GetEventSourcedAggregateOrThrow(aggregate).Persisted((Changeset)job.Payload);
+        }
+
+        private static void ValidateParallelBatchAppendOptions(ParallelBatchAppendOptions options)
         {
             if (options == null)
             {
-                return _persistence.AppendBatchAsync(writeJobs, cancellationToken);
+                return;
             }
 
             if (options.BatchSize <= 0)
@@ -314,6 +339,17 @@ namespace NStore.Domain
             if (options.MaxWriters <= 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(options), options.MaxWriters, "MaxWriters must be greater than zero.");
+            }
+        }
+
+        private Task AppendWriteJobsAsync(
+            WriteJob[] writeJobs,
+            ParallelBatchAppendOptions options,
+            CancellationToken cancellationToken)
+        {
+            if (options == null)
+            {
+                return _persistence.AppendBatchAsync(writeJobs, cancellationToken);
             }
 
             var shouldUseParallelAppend = options.MaxWriters > 1 && writeJobs.Length > options.BatchSize;
