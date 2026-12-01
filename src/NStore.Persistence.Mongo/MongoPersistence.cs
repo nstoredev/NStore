@@ -1188,7 +1188,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                 .SortByDescending(x => x.Position)
                 .Project(Builders<TChunk>.Projection.Include("_id"))
                 .Limit(1)
-                .ToCursorAsync()
+                .ToCursorAsync(cancellationToken)
                 .ConfigureAwait(false);
 
             var record = await lastRecord.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
