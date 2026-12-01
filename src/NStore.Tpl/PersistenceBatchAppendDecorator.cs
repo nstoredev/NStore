@@ -47,7 +47,25 @@ namespace NStore.Tpl
 
             _processor = new ActionBlock<AsyncWriteJob[]>
             (
-                queue => batcher.AppendBatchAsync(queue, CancellationToken.None),
+                async queue =>
+                {
+                    try
+                    {
+                        await batcher.AppendBatchAsync(queue, CancellationToken.None).ConfigureAwait(false);
+                        foreach (var job in queue)
+                        {
+                            job.CompletePositionConflict();
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        foreach (var job in queue)
+                        {
+                            job.Fault(exception);
+                        }
+                        _nStoreLogger?.LogError("Batch append failed: {0}", exception);
+                    }
+                },
                 new ExecutionDataflowBlockOptions()
                 {
                     MaxDegreeOfParallelism = Environment.ProcessorCount,
@@ -171,7 +189,12 @@ namespace NStore.Tpl
         public async Task<IChunk> AppendAsync(string partitionId, long index, object payload, string operationId,
             CancellationToken cancellationToken)
         {
-            var job = new AsyncWriteJob(partitionId, index, payload, operationId);
+            if (index < 0)
+            {
+                throw new InvalidStreamIndexException(partitionId, index);
+            }
+
+            var job = new AsyncWriteJob(partitionId, index, payload, operationId, deferPositionConflict: true);
 
             await _batch.SendAsync(job, cancellationToken).ConfigureAwait(false);
             return await job.Task.ConfigureAwait(false);
