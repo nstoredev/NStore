@@ -2,6 +2,14 @@ name: NStore CI
 
 on:
   push:
+    branches:
+      - develop
+      - master
+      - 'hotfix/**'
+      - 'release/**'
+    tags:
+      - '**'
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -13,6 +21,14 @@ jobs:
   build:
     timeout-minutes: 20
     runs-on: ${{ matrix.os }}
+    env:
+      PUBLISH_NUGET: >-
+        ${{ github.event_name != 'pull_request' &&
+            (github.ref == 'refs/heads/develop' ||
+             github.ref == 'refs/heads/master' ||
+             startsWith(github.ref, 'refs/heads/hotfix/') ||
+             startsWith(github.ref, 'refs/heads/release/') ||
+             startsWith(github.ref, 'refs/tags/')) }}
     strategy:
       matrix:
         dotnet: [ '10.x' ] #, '2.2.301', '3.0.100-preview9-014004' ]
@@ -59,11 +75,13 @@ jobs:
       env:
         NSTORE_MONGODB: mongodb://localhost/nstore
         NSTORE_MSSQL: Server=localhost,1433;user id=sa;password=sqlPw3$secure;Encrypt=False;TrustServerCertificate=True;
-        NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        NUGET_API_KEY: ${{ env.PUBLISH_NUGET == 'true' && secrets.NUGET_API_KEY || '' }}
       run: |
-        ./newbuild.ps1 -nugetPublish $true -nugetApiKey $env:NUGET_API_KEY
+        $publishNuGet = $env:PUBLISH_NUGET -eq 'true'
+        ./newbuild.ps1 -nugetPublish $publishNuGet -nugetApiKey $env:NUGET_API_KEY
 
     - name: Generate artifact attestation (attest-build-provenance)
+      if: ${{ env.PUBLISH_NUGET == 'true' }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
       uses: actions/attest-build-provenance@v1
