@@ -74,7 +74,6 @@ namespace NStore.Domain
                 }
             }
 
-            _trackingAggregates.Add(id, aggregate);
             var stream = OpenStream(id);
 
             int readCount = 0;
@@ -91,6 +90,8 @@ namespace NStore.Domain
             // aggregate will ignore because ApplyChanges is idempotent
             await stream.ReadAsync(consumer, aggregate.Version, long.MaxValue, cancellationToken).ConfigureAwait(false);
 
+            cancellationToken.ThrowIfCancellationRequested();
+
             //Check lambda subscription for errors.
             if (subscription.Failed)
             {
@@ -104,6 +105,8 @@ namespace NStore.Domain
             {
                 throw new StaleSnapshotException(snapshot.SourceId, snapshot.SourceVersion);
             }
+
+            _trackingAggregates.Add(id, aggregate);
 
             return aggregate;
         }

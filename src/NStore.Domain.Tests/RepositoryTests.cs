@@ -5,6 +5,7 @@ using NStore.Core.Persistence;
 using NStore.Core.Snapshots;
 using NStore.Core.Streams;
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -296,6 +297,94 @@ namespace NStore.Domain.Tests
             networkSimulator.ShouldThrow = true;
             await Assert.ThrowsAsync<RepositoryReadException>(() =>
               Repository.GetByIdAsync<CounterAggregate>("Counter_1")).ConfigureAwait(false);
+        }
+
+        [Fact]
+        public async Task repository_should_not_poison_cache_after_read_exception()
+        {
+            await Setup().ConfigureAwait(false);
+
+            networkSimulator.ShouldThrow = true;
+            await Assert.ThrowsAsync<RepositoryReadException>(() =>
+                Repository.GetByIdAsync<CounterAggregate>("Counter_1")).ConfigureAwait(false);
+
+            networkSimulator.ShouldThrow = false;
+            var counter = await Repository.GetByIdAsync<CounterAggregate>("Counter_1").ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(1, counter.Version);
+        }
+
+        [Fact]
+        public async Task repository_should_not_poison_cache_after_stale_snapshot()
+        {
+            _persistence = new InMemoryPersistence(new InMemoryPersistenceOptions());
+            var snapshotStore = new DefaultSnapshotStore(new InMemoryPersistence(new InMemoryPersistenceOptions()));
+            await snapshotStore.AddAsync("Counter_Stale", new SnapshotInfo("Counter_Stale", 1, new CounterAggregateState(), "1")).ConfigureAwait(false);
+            var repo = new Repository(AggregateFactory, Streams, snapshotStore);
+
+            await Assert.ThrowsAsync<StaleSnapshotException>(() =>
+                repo.GetByIdAsync<CounterAggregate>("Counter_Stale")).ConfigureAwait(false);
+
+            await Persistence.AppendAsync("Counter_Stale", 1, new Changeset(1, new object[] { new CounterIncremented() })).ConfigureAwait(false);
+
+            var counter = await repo.GetByIdAsync<CounterAggregate>("Counter_Stale").ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(1, counter.Version);
+        }
+
+        [Fact]
+        public async Task repository_should_not_poison_cache_when_read_is_cancelled()
+        {
+            using var cts = new CancellationTokenSource();
+            var simulator = new CancellingNetworkSimulator(cts, cancelOnWaitFastCall: 2);
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions
+            {
+                NetworkSimulator = simulator
+            });
+
+            await persistence.AppendAsync("Counter_Cancel", 1, new Changeset(1, new object[] { new CounterIncremented() }), "op1", CancellationToken.None).ConfigureAwait(false);
+            await persistence.AppendAsync("Counter_Cancel", 2, new Changeset(2, new object[] { new CounterIncremented() }), "op2", CancellationToken.None).ConfigureAwait(false);
+
+            var repo = new Repository(AggregateFactory, new StreamsFactory(persistence));
+            simulator.Arm();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                repo.GetByIdAsync<CounterAggregate>("Counter_Cancel", cts.Token)).ConfigureAwait(false);
+
+            var counter = await repo.GetByIdAsync<CounterAggregate>("Counter_Cancel", CancellationToken.None).ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(2, counter.Version);
+        }
+
+        private sealed class CancellingNetworkSimulator : INetworkSimulator
+        {
+            private readonly CancellationTokenSource _cts;
+            private readonly int _cancelOnWaitFastCall;
+            private int _armed;
+            private int _waitFastCalls;
+
+            public CancellingNetworkSimulator(CancellationTokenSource cts, int cancelOnWaitFastCall)
+            {
+                _cts = cts;
+                _cancelOnWaitFastCall = cancelOnWaitFastCall;
+            }
+
+            public void Arm() => Volatile.Write(ref _armed, 1);
+
+            public Task<long> WaitFast()
+            {
+                if (Volatile.Read(ref _armed) == 1 && Interlocked.Increment(ref _waitFastCalls) == _cancelOnWaitFastCall)
+                {
+                    _cts.Cancel();
+                }
+
+                return Task.FromResult(0L);
+            }
+
+            public Task<long> Wait() => Task.FromResult(0L);
         }
 
         AlwaysThrowsNetworkSimulator networkSimulator;
