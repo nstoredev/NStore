@@ -299,7 +299,7 @@ namespace NStore.Core.Snapshots
             {
                 MaxDegreeOfParallelism = maxDegreeOfParallelism,
                 CancellationToken = cancellationToken
-            }, async (item, ct) => await body(item, cancellationToken));   
+            }, (item, ct) => new ValueTask(body(item, ct)));
 #else
             return AsyncParallelExtensions.ForEachAsync(source, maxDegreeOfParallelism, body, cancellationToken);
 #endif
