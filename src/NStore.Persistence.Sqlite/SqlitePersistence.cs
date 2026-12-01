@@ -387,6 +387,7 @@ namespace NStore.Persistence.Sqlite
             if (!requests.Any())
             {
                 _logger.LogDebug("ReadForwardMultiplePartitionsWithRangesAsync called with empty partition requests");
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 

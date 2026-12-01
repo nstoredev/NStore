@@ -200,6 +200,7 @@ namespace NStore.Persistence.MsSql
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 

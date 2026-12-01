@@ -1,6 +1,7 @@
 ## Unreleased
 
 - A reused lambda subscription clears `Failed` after a successful completion or consumer-requested stop. `LastError` and `FailedPosition` retain the most recent error for diagnostics.
+- A multipartition subscription starts once and completes after the whole read, including empty requests. InMemory also reports completion for a missing partition.
 - SQL Server global reads report SQL Server errors encountered while opening the database through the subscription after retries, allowing the poller to try again. A voluntary stop during a partition read reports the partition index to `StoppedAsync` across providers.
 - A duplicate stream index now raises `DuplicateStreamIndexException` during a batch append. Duplicate operation IDs still return `null`. The decorator faults writes left unresolved when a batch finishes.
 - Synchronous disposal of `PersistenceBatchAppendDecorator` waits for accepted writes to drain and propagates shutdown errors. A stalled provider can block disposal indefinitely. To limit the wait, pass a cancellation token to `ShutdownAsync`. Cancellation ends that caller's wait while the shared shutdown continues.
