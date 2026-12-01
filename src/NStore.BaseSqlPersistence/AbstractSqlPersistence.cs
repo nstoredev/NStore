@@ -461,13 +461,15 @@ namespace NStore.BaseSqlPersistence
                 throw new ArgumentNullException(nameof(partitionIdsList));
             }
 
-            if (!partitionIdsList.Any())
+            var partitionIds = partitionIdsList.ToList();
+            if (!partitionIds.Any())
             {
+                await CompleteEmptySubscription(fromLowerIndexInclusive, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             await ScanRange(
-                    partitionIdsList: partitionIdsList,
+                    partitionIdsList: partitionIds,
                     lowerIndexInclusive: fromLowerIndexInclusive,
                     upperIndexInclusive: toUpperIndexInclusive,
 
@@ -537,6 +539,7 @@ namespace NStore.BaseSqlPersistence
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -624,6 +627,7 @@ namespace NStore.BaseSqlPersistence
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 

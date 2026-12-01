@@ -242,8 +242,19 @@ namespace NStore.Persistence.Mongo
             long toUpperIndexInclusive,
             CancellationToken cancellationToken)
         {
-            
-            var (filter, options) = CreateFilterAndOptionsForReadForwardMultiplePartition(partitionIdsList, fromLowerIndexInclusive, toUpperIndexInclusive);
+            if (partitionIdsList is null)
+            {
+                throw new ArgumentNullException(nameof(partitionIdsList));
+            }
+
+            var partitionIds = partitionIdsList.ToList();
+            if (partitionIds.Count == 0)
+            {
+                await CompleteEmptySubscription(fromLowerIndexInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            var (filter, options) = CreateFilterAndOptionsForReadForwardMultiplePartition(partitionIds, fromLowerIndexInclusive, toUpperIndexInclusive);
             ConfigureFindOptions(options);
 
             await PushToSubscriber(
@@ -306,6 +317,7 @@ namespace NStore.Persistence.Mongo
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -395,6 +407,7 @@ namespace NStore.Persistence.Mongo
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
