@@ -1,5 +1,5 @@
 ﻿using System;
-using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using NStore.Core.Persistence;
@@ -12,8 +12,9 @@ namespace NStore.Domain
     {
         private readonly IAggregateFactory _factory;
         private readonly IStreamsFactory _streams;
-        private readonly IDictionary<string, IStream> _openedStreams = new Dictionary<string, IStream>();
-        private readonly IDictionary<string, IAggregate> _trackingAggregates = new Dictionary<string, IAggregate>();
+        private readonly ConcurrentDictionary<string, IStream> _openedStreams = new ConcurrentDictionary<string, IStream>();
+        private readonly ConcurrentDictionary<string, IAggregate> _trackingAggregates = new ConcurrentDictionary<string, IAggregate>();
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _loadLocks = new ConcurrentDictionary<string, SemaphoreSlim>();
         private readonly ISnapshotStore _snapshots;
         public bool PersistEmptyChangeset { get; set; } = false;
 
@@ -46,7 +47,29 @@ namespace NStore.Domain
                 return aggregate;
             }
 
-            aggregate = _factory.Create(aggregateType);
+            // OptimisticConcurrencyStream keeps a mutable version while replaying events.
+            // Only one load per id can safely read it and publish the hydrated aggregate.
+            var loadLock = _loadLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
+            await loadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_trackingAggregates.TryGetValue(id, out aggregate))
+                {
+                    return aggregate;
+                }
+
+                aggregate = await LoadAsync(aggregateType, id, cancellationToken).ConfigureAwait(false);
+                return _trackingAggregates.GetOrAdd(id, aggregate);
+            }
+            finally
+            {
+                loadLock.Release();
+            }
+        }
+
+        private async Task<IAggregate> LoadAsync(Type aggregateType, string id, CancellationToken cancellationToken)
+        {
+            var aggregate = _factory.Create(aggregateType);
             var persister = (IEventSourcedAggregate) aggregate;
 
             SnapshotInfo snapshot = null;
@@ -105,8 +128,6 @@ namespace NStore.Domain
             {
                 throw new StaleSnapshotException(snapshot.SourceId, snapshot.SourceVersion);
             }
-
-            _trackingAggregates.Add(id, aggregate);
 
             return aggregate;
         }
@@ -190,14 +211,7 @@ namespace NStore.Domain
 
         protected virtual IStream OpenStream(string streamId)
         {
-            if (_openedStreams.TryGetValue(streamId, out IStream stream))
-            {
-                return stream;
-            }
-
-            stream = _streams.OpenOptimisticConcurrency(streamId);
-            _openedStreams.Add(streamId, stream);
-            return stream;
+            return _openedStreams.GetOrAdd(streamId, id => _streams.OpenOptimisticConcurrency(id));
         }
 
 
@@ -208,11 +222,14 @@ namespace NStore.Domain
                 if (aggregate.IsNew)
                 {
                     var newStream = OpenStream(aggregate.Id);
+                    if (!_trackingAggregates.TryAdd(aggregate.Id, aggregate))
+                    {
+                        throw new RepositoryMismatchException($"Aggregate {aggregate.Id} is already tracked by this repository");
+                    }
                     if (newStream is OptimisticConcurrencyStream os)
                     {
                         os.MarkAsNew();
                     }
-                    _trackingAggregates.Add(aggregate.Id, aggregate);
 
                     return newStream;
                 }
@@ -227,6 +244,7 @@ namespace NStore.Domain
         {
             _trackingAggregates.Clear();
             _openedStreams.Clear();
+            _loadLocks.Clear();
         }
     }
 }

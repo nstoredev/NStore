@@ -359,6 +359,42 @@ namespace NStore.Domain.Tests
             Assert.Equal(2, counter.Version);
         }
 
+        [Fact]
+        public async Task overlapping_reads_return_the_same_fully_loaded_aggregate()
+        {
+            var network = new PausedReadSimulator();
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions { NetworkSimulator = network });
+            await persistence.AppendAsync("Counter", 1, new Changeset(1, new object[] { new CounterIncremented() }));
+            var repo = new Repository(AggregateFactory, new StreamsFactory(persistence));
+
+            var first = repo.GetByIdAsync<CounterAggregate>("Counter");
+            var second = repo.GetByIdAsync<CounterAggregate>("Counter");
+            Assert.False(first.IsCompleted);
+            Assert.False(second.IsCompleted);
+            network.Resume();
+
+            var counters = await Task.WhenAll(first, second);
+            Assert.Same(counters[0], counters[1]);
+            Assert.Equal(1, counters[0].Version);
+            Assert.Equal(1, network.ReadCount);
+        }
+
+        private sealed class PausedReadSimulator : INetworkSimulator
+        {
+            private readonly TaskCompletionSource<long> _resume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private int _readCount;
+            public int ReadCount => _readCount;
+            public void Resume() => _resume.SetResult(0L);
+
+            public Task<long> WaitFast()
+            {
+                Interlocked.Increment(ref _readCount);
+                return _resume.Task;
+            }
+
+            public Task<long> Wait() => Task.FromResult(0L);
+        }
+
         private sealed class CancellingNetworkSimulator : INetworkSimulator
         {
             private readonly CancellationTokenSource _cts;

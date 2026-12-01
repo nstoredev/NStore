@@ -103,7 +103,7 @@ namespace NStore.Core.Tests.InMemory
         public async Task ReadOneAsync_WhenSimulatorThrows_PropagatesOriginalExceptionAndAllowsSubsequentWrites()
         {
             var simulator = new ToggleThrowingNetworkSimulator();
-            var persistence = new InMemoryPersistence(simulator);
+            using var persistence = new InMemoryPersistence(simulator);
             var first = await persistence.AppendAsync("p1", 1, "v1", "op1", CancellationToken.None);
 
             simulator.ShouldThrow = true;
@@ -140,7 +140,7 @@ namespace NStore.Core.Tests.InMemory
         [InlineData(-1)]
         public async Task ReadOneAsync_WithNonPositivePosition_ReturnsNull(long position)
         {
-            var persistence = new InMemoryPersistence();
+            using var persistence = new InMemoryPersistence();
             await persistence.AppendAsync("p1", 1, "v1", "op1", CancellationToken.None);
 
             var chunk = await persistence.ReadOneAsync(position, CancellationToken.None);

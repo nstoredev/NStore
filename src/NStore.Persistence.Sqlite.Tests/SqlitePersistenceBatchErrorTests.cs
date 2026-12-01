@@ -123,6 +123,25 @@ namespace NStore.Persistence.Sqlite.Tests
         }
 
         [Fact]
+        public async Task decorated_append_rejects_only_the_caller_with_a_negative_index()
+        {
+            using var decorator = new PersistenceBatchAppendDecorator(
+                _persistence, NStoreNullLoggerFactory.Instance.CreateLogger(nameof(SqlitePersistenceBatchErrorTests)),
+                batchSize: 2, flushTimeout: 60_000);
+            var timeout = TimeSpan.FromSeconds(5);
+            var first = decorator.AppendAsync("first", 1, "one", null, CancellationToken.None);
+            var invalid = decorator.AppendAsync("invalid", -1, "bad", null, CancellationToken.None);
+            var second = decorator.AppendAsync("second", 1, "two", null, CancellationToken.None);
+
+            var error = await Assert.ThrowsAsync<InvalidStreamIndexException>(() => invalid.WaitAsync(timeout));
+            Assert.Equal("invalid", error.StreamId);
+            Assert.Equal(-1, error.StreamIndex);
+            var chunks = await Task.WhenAll(first, second).WaitAsync(timeout);
+            Assert.Equal("one", (await _persistence.ReadOneAsync(chunks[0].Position, CancellationToken.None)).Payload);
+            Assert.Equal("two", (await _persistence.ReadOneAsync(chunks[1].Position, CancellationToken.None)).Payload);
+        }
+
+        [Fact]
         public async Task append_batch_preserves_unserialized_payload_on_chunk()
         {
             var payload = new TestPayload { Name = "item", Value = 42 };
