@@ -1794,6 +1794,47 @@ namespace NStore.Persistence.Tests
         }
 
         [Fact]
+        public async Task ranged_read_awaits_first_callback_and_stops_before_another_partition()
+        {
+            // Each partition contributes one eligible chunk, in either delivery order.
+            var requests = new[] { new PartitionReadRequest("mbpra", 1, 1), new PartitionReadRequest("mbprb", 1, 1) };
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delivered = 0;
+            var stopped = 0;
+            var completed = 0;
+            var subscription = new LambdaSubscription(_ =>
+            {
+                Interlocked.Increment(ref delivered);
+                entered.TrySetResult(true);
+                return decision.Task;
+            })
+            {
+                OnStop = _ => { Interlocked.Increment(ref stopped); return Task.CompletedTask; },
+                OnComplete = _ => { Interlocked.Increment(ref completed); return Task.CompletedTask; }
+            };
+
+            var timeout = TimeSpan.FromSeconds(10);
+            var read = Store.ReadForwardMultiplePartitionsWithRangesAsync(requests, subscription, CancellationToken.None);
+            try
+            {
+                await entered.Task.WaitAsync(timeout);
+                Assert.False(read.IsCompleted);
+                Assert.Equal(1, Volatile.Read(ref delivered));
+            }
+            finally
+            {
+                decision.SetResult(false); // Stop after acknowledging the first chunk.
+                await read.WaitAsync(timeout);
+            }
+
+            Assert.Null(subscription.LastError);
+            Assert.Equal(1, stopped);
+            Assert.Equal(0, completed);
+            Assert.Equal(1, Volatile.Read(ref delivered));
+        }
+
+        [Fact]
         public async Task subscription_honors_stop_signal()
         {
             var requests = new[]
