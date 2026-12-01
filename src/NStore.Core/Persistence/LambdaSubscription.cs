@@ -11,13 +11,15 @@ namespace NStore.Core.Persistence
         public delegate Task OnStopDelegate(long position);
 
         private readonly ChunkProcessor _fn;
-        private Exception _failed;
-        private long _failedPosition;
+        private bool _stoppedVoluntarily;
 
         public bool ReadCompleted { get; private set; }
-        public bool Failed => this._failed != null;
-        public long FailedPosition => _failedPosition;
-        public Exception LastError => _failed;
+        /// <summary>True after an error until a subsequent read completes or voluntarily stops successfully.</summary>
+        public bool Failed { get; private set; }
+        /// <summary>Position reported with the most recent error, including after recovery.</summary>
+        public long FailedPosition { get; private set; }
+        /// <summary>The most recent error, retained after recovery for diagnostics.</summary>
+        public Exception LastError { get; private set; }
 
         public OnErrorDelegate OnError { get; set; }
         public OnStartDelegate OnStart { get; set; }
@@ -31,11 +33,23 @@ namespace NStore.Core.Persistence
 
         public Task<bool> OnNextAsync(IChunk chunk)
         {
-            return this._fn(chunk);
+            _stoppedVoluntarily = false;
+            var processing = this._fn(chunk);
+            if (!Failed)
+                return processing;
+
+            if (processing.Status == TaskStatus.RanToCompletion)
+            {
+                _stoppedVoluntarily = !processing.Result;
+                return processing;
+            }
+
+            return TrackVoluntaryStopAsync(processing);
         }
 
         public Task OnStartAsync(long indexOrPosition)
         {
+            _stoppedVoluntarily = false;
             return OnStart != null
                 ? OnStart(indexOrPosition)
                 : Task.CompletedTask;
@@ -43,25 +57,56 @@ namespace NStore.Core.Persistence
 
         public Task CompletedAsync(long indexOrPosition)
         {
-            this.ReadCompleted = true;
-
-            return OnComplete != null
+            ReadCompleted = true;
+            _stoppedVoluntarily = false;
+            var completed = OnComplete != null
                 ? OnComplete(indexOrPosition)
                 : Task.CompletedTask;
+            return FinishRead(completed, true);
         }
 
         public Task StoppedAsync(long indexOrPosition)
         {
-            this.ReadCompleted = true;
-            return OnStop != null
+            ReadCompleted = true;
+            var clearFailure = _stoppedVoluntarily;
+            _stoppedVoluntarily = false;
+            var stopped = OnStop != null
                 ? OnStop(indexOrPosition)
                 : Task.CompletedTask;
+            return FinishRead(stopped, clearFailure);
+        }
+
+        private async Task<bool> TrackVoluntaryStopAsync(Task<bool> processing)
+        {
+            var keepReading = await processing.ConfigureAwait(false);
+            _stoppedVoluntarily = !keepReading;
+            return keepReading;
+        }
+
+        private Task FinishRead(Task callback, bool clearFailure)
+        {
+            if (!clearFailure || !Failed)
+                return callback;
+
+            if (callback.Status != TaskStatus.RanToCompletion)
+                return ClearFailureAfterAsync(callback);
+
+            Failed = false;
+            return callback;
+        }
+
+        private async Task ClearFailureAfterAsync(Task callback)
+        {
+            await callback.ConfigureAwait(false);
+            Failed = false;
         }
 
         public Task OnErrorAsync(long indexOrPosition, Exception ex)
         {
-            _failed = ex;
-            _failedPosition = indexOrPosition;
+            _stoppedVoluntarily = false;
+            LastError = ex;
+            FailedPosition = indexOrPosition;
+            Failed = ex != null;
 
             return OnError != null
                 ? OnError(indexOrPosition, ex)

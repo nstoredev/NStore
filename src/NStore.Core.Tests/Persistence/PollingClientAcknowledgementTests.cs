@@ -57,8 +57,11 @@ namespace NStore.Core.Tests.Persistence
             var poller = CreatePoller(persistence, 0, subscription);
 
             await poller.Poll().ConfigureAwait(false);
+            Assert.True(subscription.Failed);
             await poller.Poll().ConfigureAwait(false);
 
+            Assert.False(subscription.Failed);
+            Assert.IsType<TransientConsumerException>(subscription.LastError);
             Assert.Equal(new long[] { 1, 1, 2, 3 }, deliveries);
             Assert.Equal(3, poller.Position);
         }

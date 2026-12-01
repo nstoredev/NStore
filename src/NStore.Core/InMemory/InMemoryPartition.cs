@@ -38,7 +38,7 @@ namespace NStore.Core.InMemory
         {
             if (limit <= 0)
             {
-                await PushToSubscriber(fromLowerIndexInclusive, subscription, Array.Empty<MemoryChunk>(), cancellationToken).ConfigureAwait(false);
+                await CompleteEmptyReadAsync(fromLowerIndexInclusive, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -68,7 +68,7 @@ namespace NStore.Core.InMemory
         {
             if (limit <= 0)
             {
-                return PushToSubscriber(fromUpperIndexInclusive, subscription, Array.Empty<MemoryChunk>(), cancellationToken);
+                return CompleteEmptyReadAsync(fromUpperIndexInclusive, subscription, cancellationToken);
             }
 
             MemoryChunk[] result;
@@ -120,6 +120,11 @@ namespace NStore.Core.InMemory
             }
         }
 
+        internal Task CompleteEmptyReadAsync(long start, ISubscription subscription, CancellationToken cancellationToken)
+        {
+            return PushToSubscriber(start, subscription, Array.Empty<MemoryChunk>(), cancellationToken);
+        }
+
         private async Task PushToSubscriber(
             long start,
             ISubscription subscription,
@@ -132,6 +137,7 @@ namespace NStore.Core.InMemory
 
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 foreach (var chunk in chunks)
                 {
                     index = chunk.Index;
@@ -140,10 +146,12 @@ namespace NStore.Core.InMemory
 
                     if (!await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false))
                     {
-                        await subscription.CompletedAsync(index).ConfigureAwait(false);
+                        await subscription.StoppedAsync(index).ConfigureAwait(false);
                         return;
                     }
                 }
+
+                await subscription.CompletedAsync(index).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -155,8 +163,6 @@ namespace NStore.Core.InMemory
                 await subscription.OnErrorAsync(index, e).ConfigureAwait(false);
                 return;
             }
-
-            await subscription.CompletedAsync(index).ConfigureAwait(false);
         }
 
         public Boolean Write(MemoryChunk chunk)
