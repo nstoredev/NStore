@@ -1210,6 +1210,47 @@ namespace NStore.Domain.Tests
             Assert.IsType<Changeset>(chunk.Payload);
         }
 
+        [Fact]
+        public async Task SaveManyAsync_should_persist_the_second_snapshot_when_the_first_cannot_be_created()
+        {
+            var snapshots = new DefaultSnapshotStore(new InMemoryPersistence());
+            var first = new TicketWithFailingSnapshot();
+            first.Init("Ticket_1");
+            var second = Ticket.CreateNew("Ticket_2");
+            first.Sale();
+            second.Sale();
+
+            await using (var batchStore = new DefaultSnapshotBatchStore(snapshots))
+            {
+                SnapshotBatchStore = batchStore;
+                var result = await BatchRepository.SaveManyAsync(new[] { first, second }, "snapshot_creation_failure");
+
+                Assert.True(result.Success);
+                Assert.Equal(2, result.Results.Count);
+                foreach (var ticket in new[] { first, second })
+                {
+                    Assert.Equal(1, ticket.Version);
+                    Assert.False(ticket.IsDirty);
+                    var chunk = await Persistence.ReadSingleBackwardAsync(ticket.Id);
+                    var changeset = Assert.IsType<Changeset>(chunk.Payload);
+                    Assert.IsType<TicketSold>(Assert.Single(changeset.Events));
+                }
+            }
+
+            Assert.Null(await snapshots.GetLastAsync(first.Id, CancellationToken.None));
+            var snapshot = await snapshots.GetLastAsync(second.Id, CancellationToken.None);
+            Assert.NotNull(snapshot);
+            Assert.Equal(second.Id, snapshot.SourceId);
+            Assert.Equal(second.Version, snapshot.SourceVersion);
+            Assert.True(Assert.IsType<TicketState>(snapshot.Payload).HasBeenSold);
+            Assert.Contains(first.Id, Assert.Single(_loggerFactory.Logger.WarningArgs));
+        }
+
+        private sealed class TicketWithFailingSnapshot : Ticket
+        {
+            protected override string StateSignature => throw new InvalidOperationException("Cannot create snapshot");
+        }
+
         private sealed class ThrowingSnapshotBatchStore : ISnapshotBatchStore
         {
             public int AddManyCallCount { get; private set; }

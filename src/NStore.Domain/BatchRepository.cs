@@ -288,7 +288,24 @@ namespace NStore.Domain
                         MarkPersisted(aggregate, job);
                         if (_snapshotBatchStore != null && aggregate is ISnapshottable snapshottable)
                         {
-                            snapshotsToSave[aggregate.Id] = snapshottable.GetSnapshot();
+                            SnapshotInfo snapshot;
+                            try
+                            {
+                                snapshot = snapshottable.GetSnapshot();
+                            }
+                            catch (Exception ex)
+                            {
+                                // The events have committed. Continue reconciling the remaining aggregates.
+                                if (_logger.IsWarningEnabled)
+                                {
+                                    _logger.LogWarning(
+                                        "Snapshot creation failed for aggregate {AggregateId} after commit. Error: {ErrorType}: {ErrorMessage}",
+                                        aggregate.Id, ex.GetType().Name, ex.Message);
+                                }
+                                continue;
+                            }
+
+                            snapshotsToSave[aggregate.Id] = snapshot;
                         }
                     }
                     else
