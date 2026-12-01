@@ -1,3 +1,8 @@
+## Unreleased
+
+- A duplicate stream index now raises `DuplicateStreamIndexException` during a batch append. Duplicate operation IDs still return `null`. The decorator faults writes left unresolved when a batch finishes.
+- Synchronous disposal of `PersistenceBatchAppendDecorator` waits for accepted writes to drain and propagates shutdown errors. A stalled provider can block disposal indefinitely. To limit the wait, pass a cancellation token to `ShutdownAsync`. Cancellation ends that caller's wait while the shared shutdown continues.
+
 ## 1.2.0
 
 - **Breaking (delivery semantics):** `PollingClient` now advances its position only **after** `ISubscription.OnNextAsync` completes successfully. A faulted or cancelled `OnNextAsync` no longer advances the checkpoint, so the chunk is retained and redelivered on the next poll (and after a restart from the last acknowledged position). Previously the position was advanced *before* dispatch, which permanently skipped any chunk whose consumer threw.

@@ -582,6 +582,32 @@ namespace NStore.Core.Tests.Tpl
                 _decorator.AppendAsync("a", 1, "payload", null, CancellationToken.None).WaitAsync(TestTimeout));
         }
 
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-2)]
+        public void Constructor_RejectsInvalidFlushTimeout(int timeout)
+        {
+            Assert.Throws<ArgumentOutOfRangeException>("flushTimeout", () =>
+                new PersistenceBatchAppendDecorator(_persistence, _loggerMock.Object, 1, timeout));
+        }
+
+        [Theory]
+        [InlineData(WriteJob.WriteResult.None)]
+        [InlineData(WriteJob.WriteResult.DuplicatedPosition)]
+        public async Task StandaloneJob_CompletesWhenProviderReportsConflict(WriteJob.WriteResult result)
+        {
+            var persistence = new Mock<IEnhancedPersistence>();
+            persistence.Setup(p => p.AppendBatchAsync(It.IsAny<WriteJob[]>(), CancellationToken.None))
+                .Returns((WriteJob[] jobs, CancellationToken _) =>
+                {
+                    Assert.Single(jobs).Failed(result);
+                    return Task.CompletedTask;
+                });
+            var job = new AsyncWriteJob("a", 1, "payload", null);
+            await persistence.Object.AppendBatchAsync(new[] { job }, CancellationToken.None);
+            Assert.Null(await job.Task.WaitAsync(TestTimeout));
+        }
+
         [Fact]
         public async Task ShutdownAsync_ConcurrentCallsAndDisposeAsync_ShouldWaitForPendingWrites()
         {
@@ -602,6 +628,10 @@ namespace NStore.Core.Tests.Tpl
             var disposal = _decorator.DisposeAsync().AsTask();
             try
             {
+                using var cancellation = new CancellationTokenSource();
+                var cancellableWait = _decorator.ShutdownAsync(cancellation.Token);
+                cancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancellableWait.WaitAsync(TestTimeout));
                 Assert.False(first.IsCompleted);
                 Assert.False(second.IsCompleted);
                 Assert.False(disposal.IsCompleted);
@@ -612,6 +642,35 @@ namespace NStore.Core.Tests.Tpl
             }
 
             await Task.WhenAll(first, second, disposal).WaitAsync(TestTimeout);
+            Assert.Same(chunk, await write.WaitAsync(TestTimeout));
+        }
+
+        [Fact]
+        public async Task Dispose_WaitsForTheProviderToFinishTheFinalPartialBatch()
+        {
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var chunk = Mock.Of<IChunk>();
+            CreateBatchDecorator(async jobs =>
+            {
+                entered.SetResult(true);
+                await release.Task.WaitAsync(TestTimeout);
+                Assert.Single(jobs).Succeeded(chunk);
+            }, batchSize: 2);
+
+            var write = _decorator.AppendAsync("a", 1, "payload", null, CancellationToken.None);
+            var disposal = Task.Run(_decorator.Dispose);
+            try
+            {
+                // With the timer disabled, only Dispose can flush this partial batch.
+                await entered.Task.WaitAsync(TestTimeout);
+                Assert.False(disposal.IsCompleted);
+            }
+            finally
+            {
+                release.SetResult(true);
+            }
+            await disposal.WaitAsync(TestTimeout);
             Assert.Same(chunk, await write.WaitAsync(TestTimeout));
         }
 

@@ -30,6 +30,11 @@ namespace NStore.Tpl
             int batchSize,
             int flushTimeout)
         {
+            if (flushTimeout != Timeout.Infinite && flushTimeout <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(flushTimeout));
+            }
+
             _cts = new CancellationTokenSource();
             var batcher = (IEnhancedPersistence)persistence;
             _batch = new BatchBlock<AsyncWriteJob>(batchSize, new GroupingDataflowBlockOptions()
@@ -209,7 +214,7 @@ namespace NStore.Tpl
                 throw new InvalidStreamIndexException(partitionId, index);
             }
 
-            var job = new AsyncWriteJob(partitionId, index, payload, operationId);
+            var job = new AsyncWriteJob(partitionId, index, payload, operationId, batchOwnsCompletion: true);
 
             if (!await _batch.SendAsync(job, cancellationToken).ConfigureAwait(false))
             {
@@ -258,11 +263,36 @@ namespace NStore.Tpl
         /// <returns>A task representing the async shutdown operation.</returns>
         public Task ShutdownAsync(CancellationToken cancellationToken = default)
         {
+            Task shutdown;
             lock (_shutdownLock)
             {
-                return _shutdownTask ?? (_shutdownTask = ShutdownCoreAsync());
+                shutdown = _shutdownTask ?? (_shutdownTask = ShutdownCoreAsync());
+            }
+
+            if (!cancellationToken.CanBeCanceled || shutdown.IsCompleted)
+            {
+                return shutdown;
+            }
+
+#if NET8_0_OR_GREATER
+            return shutdown.WaitAsync(cancellationToken);
+#else
+            return WaitForShutdownAsync(shutdown, cancellationToken);
+#endif
+        }
+
+#if !NET8_0_OR_GREATER
+        private static async Task WaitForShutdownAsync(Task shutdown, CancellationToken cancellationToken)
+        {
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => cancelled.TrySetCanceled(cancellationToken)))
+            {
+                var completed = await Task.WhenAny(shutdown, cancelled.Task).ConfigureAwait(false);
+                await completed.ConfigureAwait(false);
             }
         }
+
+#endif
 
         private async Task ShutdownCoreAsync()
         {
@@ -294,6 +324,10 @@ namespace NStore.Tpl
             }
         }
 
+        /// <summary>
+        /// Waits synchronously for all accepted writes. A stalled provider can delay disposal
+        /// indefinitely. Use ShutdownAsync with a cancellation token to bound the caller's wait.
+        /// </summary>
         public void Dispose()
         {
             Dispose(true);
