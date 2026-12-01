@@ -327,6 +327,44 @@ namespace NStore.Core.Tests.Snapshots
         }
 
         // AddManyAsync tests
+        [Fact(Timeout = 10000)]
+        public async Task add_many_async_completes_on_enqueue_and_dispose_waits_for_the_write()
+        {
+            var writeStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseWrite = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var persisted = new FakeSnapshotStore();
+            var blockingStore = new Mock<ISnapshotStore>();
+            blockingStore.Setup(s => s.AddAsync(It.IsAny<string>(), It.IsAny<SnapshotInfo>(), It.IsAny<CancellationToken>()))
+                .Returns(async (string id, SnapshotInfo value, CancellationToken token) =>
+                {
+                    writeStarted.SetResult(true);
+                    await releaseWrite.Task;
+                    await persisted.AddAsync(id, value, token);
+                });
+
+            var batchStore = new DefaultSnapshotBatchStore(blockingStore.Object);
+            const string id = "Order-1";
+            var snapshot = new SnapshotInfo(id, 5, "payload", "v1");
+            Task drain = null;
+            try
+            {
+                var enqueue = batchStore.AddManyAsync(new Dictionary<string, SnapshotInfo> { [id] = snapshot }, CancellationToken.None);
+                Assert.True(enqueue.IsCompletedSuccessfully);
+                await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                drain = batchStore.DisposeAsync().AsTask();
+                Assert.False(drain.IsCompleted);
+                Assert.Null(await persisted.GetLastAsync(id, CancellationToken.None));
+            }
+            finally
+            {
+                releaseWrite.SetResult(true);
+                await (drain ?? batchStore.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            Assert.Same(snapshot, await persisted.GetLastAsync(id, CancellationToken.None));
+        }
+
         [Fact]
         public async Task add_many_async_should_throw_when_snapshots_is_null()
         {
