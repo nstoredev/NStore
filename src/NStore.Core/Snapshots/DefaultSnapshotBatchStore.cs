@@ -265,13 +265,13 @@ namespace NStore.Core.Snapshots
                 {
                     await _snapshotStore.AddAsync(snapshot.Key, snapshot.Value, ct).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
                 catch (Exception ex)
                 {
-                    // Best-effort: silently ignore failures
+                    // Store-local timeouts are best-effort failures for this partition.
                     _logger.LogError($"AddAsync failed for partition {snapshot.Key}. Exception: {ex.Message}.\n{ex}");
                 }
             }, cancellationToken).ConfigureAwait(false);

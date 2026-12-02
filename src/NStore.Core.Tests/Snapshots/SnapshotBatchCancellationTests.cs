@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Moq;
+using NStore.Core.Logging;
 using NStore.Core.Snapshots;
 using Xunit;
 
@@ -9,6 +11,44 @@ namespace NStore.Core.Tests.Snapshots
 {
     public class SnapshotBatchCancellationTests
     {
+        [TwoProcessorFact(Timeout = 10000)]
+        public async Task add_many_should_finish_an_active_write_when_another_write_times_out()
+        {
+            var healthyStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failureLogged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var logger = new Mock<INStoreLogger>();
+            logger.Setup(l => l.LogError(It.IsAny<string>(), It.IsAny<object[]>()))
+                .Callback(() => failureLogged.TrySetResult(true));
+            var factory = Mock.Of<INStoreLoggerFactory>(f => f.CreateLogger(It.IsAny<string>()) == logger.Object);
+
+            var healthy = new SnapshotInfo("healthy", 1, "payload", "v1");
+            SnapshotInfo saved = null;
+            var store = new Mock<ISnapshotStore>();
+            store.Setup(s => s.AddAsync("healthy", healthy, It.IsAny<CancellationToken>()))
+                .Returns(async (string _, SnapshotInfo snapshot, CancellationToken token) =>
+                {
+                    healthyStarted.SetResult(true);
+                    await failureLogged.Task.WaitAsync(token);
+                    saved = snapshot;
+                });
+            store.Setup(s => s.AddAsync("timeout", It.IsAny<SnapshotInfo>(), It.IsAny<CancellationToken>()))
+                .Returns(async () =>
+                {
+                    await healthyStarted.Task;
+                    throw new OperationCanceledException("Store write timed out");
+                });
+
+            await using var batch = new DefaultSnapshotBatchStore(store.Object, factory);
+            await batch.AddManyAsync(new Dictionary<string, SnapshotInfo>
+            {
+                ["healthy"] = healthy,
+                ["timeout"] = new SnapshotInfo("timeout", 1, "payload", "v1")
+            }, CancellationToken.None);
+            await batch.DisposeAsync();
+
+            Assert.Same(healthy, saved);
+        }
+
         [Fact(Timeout = 10000)]
         public Task get_many_should_wait_for_an_active_read_after_caller_cancellation()
             => AssertReadIsDrainedAsync(cancelFromCaller: true);
