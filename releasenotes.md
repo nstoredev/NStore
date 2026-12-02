@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Breaking change for SQL Server consumers ([#91](https://github.com/nstoredev/NStore/issues/91)).** NStore.Persistence.MsSql now uses `Microsoft.Data.SqlClient` 6.1.8 on `netstandard2.0`, `net8.0`, and `net10.0`. Migrate both the connection and transaction passed to `IMsSqlAsyncContext.Join` or `MsSqlContext`, update `SqlException` handlers to the new namespace, and recompile your application. The driver enables encryption by default. Configure a trusted server certificate whose name matches the connection string.
 - A reused lambda subscription clears `Failed` after a successful completion or consumer-requested stop. `LastError` and `FailedPosition` retain the most recent error for diagnostics.
 - A multipartition subscription starts once and completes after the whole read, including empty requests. InMemory also reports completion for a missing partition. `OnNextAsync` callbacks are awaited serially within each read, including reads across partitions.
 - SQL Server global reads report SQL Server errors encountered while opening the database through the subscription after retries, allowing the poller to try again. A voluntary stop during a partition read reports the partition index to `StoppedAsync` across providers.
