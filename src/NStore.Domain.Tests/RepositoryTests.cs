@@ -481,6 +481,36 @@ namespace NStore.Domain.Tests
         }
 
         [Fact]
+        public async Task overlapping_first_saves_append_the_pending_changes_only_once()
+        {
+            var ticket = Ticket.CreateNew("first");
+            ticket.Sale();
+            using var pause = new ManualResetEventSlim();
+            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var repo = new Repository(AggregateFactory, Streams);
+            var first = Task.Run(() => repo.SaveAsync(ticket, "first", _ =>
+            {
+                reached.SetResult();
+                if (!pause.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }));
+            Task second;
+            try
+            {
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                second = repo.SaveAsync(ticket, "second");
+            }
+            finally
+            {
+                pause.Set();
+            }
+
+            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+            var recorder = new Recorder();
+            await Streams.Open("first").ReadAsync(recorder, 0);
+            Assert.Equal(1, recorder.Length);
+        }
+
+        [Fact]
         public async Task clear_during_failed_first_save_removes_the_pending_aggregate()
         {
             var repo = new Repository(AggregateFactory, Streams);

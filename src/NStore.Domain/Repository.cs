@@ -262,11 +262,13 @@ namespace NStore.Domain
             var id = aggregate.Id;
             while (true)
             {
-                var generation = _tracking;
-                var entry = generation.GetOrAdd(id, _ => new TrackingEntry());
+                var entry = _tracking.GetOrAdd(id, _ => new TrackingEntry());
                 await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
+                    // Another first save may have committed the captured changeset while we waited.
+                    if (!aggregate.IsNew) break;
+                    ConcurrentDictionary<string, TrackingEntry> generation;
                     lock (_firstSaves)
                     {
                         if (!IsCurrent(id, entry)) continue;
@@ -316,6 +318,9 @@ namespace NStore.Domain
                     entry.Gate.Release();
                 }
             }
+
+            // Re-evaluate the pending changes and the current tracking entry after the first commit.
+            await SaveAsync(aggregate, operationId, headers, cancellationToken).ConfigureAwait(false);
         }
 
         private void ResetTracking()
