@@ -398,13 +398,13 @@ namespace NStore.Core.InMemory
 
             public async Task<bool> OnNextAsync(IChunk chunk)
             {
-                Position = chunk.Index;
                 if (_seen != null && !_seen.Add(chunk.Index))
                 {
                     // already seen this index for this partition -> skip but keep reading
                     return true;
                 }
 
+                Position = chunk.Index;
                 var cont = await _inner.OnNextAsync(chunk).ConfigureAwait(false);
                 if (!cont)
                 {

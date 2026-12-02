@@ -169,7 +169,8 @@ namespace NStore.Core.Tests.InMemory
             {
                 new PartitionReadRequest("a", 2, 3),
                 new PartitionReadRequest("a", 1, 2),
-                new PartitionReadRequest("b", 0, 4)
+                new PartitionReadRequest("b", 0, 4),
+                new PartitionReadRequest("b", 2, 2)
             });
 
             Assert.Equal(mode == 1
