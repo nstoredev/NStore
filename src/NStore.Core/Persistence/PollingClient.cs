@@ -27,15 +27,19 @@ namespace NStore.Core.Persistence
             {
                 _logger.LogDebug("OnNext {Position}", chunk.Position);
 
-                if (chunk.Position != Position + 1)
+                var expectedPosition = Position + 1;
+                if (chunk.Position != expectedPosition)
                 {
+                    var lastMissingPosition = chunk.Position - 1;
                     if (_stopOnHole)
                     {
                         RetriesOnHole++;
-                        _logger.LogDebug("Hole detected on {Position} - {Retries}", chunk.Position, RetriesOnHole);
+                        _logger.LogDebug("Hole detected from {FirstMissingPosition} through {LastMissingPosition} - {Retries}",
+                            expectedPosition, lastMissingPosition, RetriesOnHole);
                         return Task.FromResult(false);
                     }
-                    _logger.LogWarning("Skipping hole on {Position}", chunk.Position);
+                    _logger.LogWarning("Skipping hole from {FirstMissingPosition} through {LastMissingPosition}",
+                        expectedPosition, lastMissingPosition);
                 }
 
                 // At-least-once delivery: dispatch the chunk to the consumer FIRST and only
