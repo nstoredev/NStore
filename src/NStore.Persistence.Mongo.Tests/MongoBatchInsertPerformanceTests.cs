@@ -19,8 +19,6 @@ namespace NStore.Persistence.Mongo.Tests
 {
     public abstract class MongoBatchInsertPerformanceTestBase : BasePersistenceTest
     {
-        private const string PerformanceConfigPath = "NStore:Mongo:Performance";
-        protected const string PerfEnabledConfigKey = PerformanceConfigPath + ":Enabled";
         protected const string PerformanceProfilesConfigPath = PerformanceConfigPath + ":TestParameters";
         protected const string PartitionCountConfigKey = PerformanceConfigPath + ":PartitionCount";
         protected const string DefaultTotalChunksConfigKey = PerformanceConfigPath + ":DefaultTotalChunks";
@@ -31,16 +29,10 @@ namespace NStore.Persistence.Mongo.Tests
         protected const string SuiteLogFileConfigKey = PerformanceConfigPath + ":SuiteLogFile";
         private const string ParallelBatchSizeConfigKey = PerformanceConfigPath + ":ParallelBatchSize";
         private const string ParallelWritersConfigKey = PerformanceConfigPath + ":ParallelWriters";
-        private const string PerfMongoConnectionConfigKey = PerformanceConfigPath + ":ConnectionString";
         protected const int InterScenarioDelaySeconds = 5;
         protected const int WorkerShutdownTimeoutSeconds = 30;
-        protected const int PerformanceTestTimeoutMilliseconds = 10 * 60 * 1000;
+        protected const int PerformanceTestTimeoutMilliseconds = 4 * 60 * 1000;
         protected static readonly TimeSpan PerformanceTestTimeout = TimeSpan.FromMilliseconds(PerformanceTestTimeoutMilliseconds);
-
-        private static readonly string[] MongoConnectionConfigKeys =
-        {
-            "NStore:Mongo:ConnectionString"
-        };
 
         protected const int DurationSampleLimit = 4_096;
         private const string LongTextTemplate =
@@ -493,21 +485,14 @@ namespace NStore.Persistence.Mongo.Tests
             }
 
             var config = GetTestConfiguration();
-            var mongo = ReadFirstConfiguredValue(config, MongoConnectionConfigKeys);
+            var mongo = config[MongoConnectionConfigKey];
             if (!string.IsNullOrWhiteSpace(mongo))
             {
                 return mongo;
             }
 
             throw new TestMisconfiguredException(
-                $"Mongo connection string not set. Configure appsettings/user-secrets keys: {PerfMongoConnectionConfigKey} (when {PerfEnabledConfigKey}=true) or {string.Join(", ", MongoConnectionConfigKeys)}.");
-        }
-
-        private static string ReadFirstConfiguredValue(IConfiguration config, string[] keys)
-        {
-            return keys
-                .Select(t => config[t])
-                .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+                $"Mongo connection string not set. Configure appsettings/user-secrets keys: {PerfMongoConnectionConfigKey} (when {PerfEnabledConfigKey}=true) or {MongoConnectionConfigKey}.");
         }
 
         protected static int ResolveEffectiveWriterCount(

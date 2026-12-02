@@ -235,7 +235,9 @@ namespace NStore.Domain
             ParallelBatchAppendOptions parallelBatchAppendOptions = null,
             CancellationToken cancellationToken = default)
         {
-            ValidateParallelBatchAppendOptions(parallelBatchAppendOptions);
+            (int BatchSize, int MaxWriters)? appendLimits = parallelBatchAppendOptions == null
+                ? null
+                : ParallelBatchAppendOptions.GetValidatedValues(parallelBatchAppendOptions);
 
             if (!aggregates.Any())
             {
@@ -255,7 +257,7 @@ namespace NStore.Domain
                 // Step 2: Execute batch append
                 try
                 {
-                    await AppendWriteJobsAsync(writeJobsArray, parallelBatchAppendOptions, cancellationToken).ConfigureAwait(false);
+                    await AppendWriteJobsAsync(writeJobsArray, appendLimits, cancellationToken).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -353,38 +355,18 @@ namespace NStore.Domain
             GetEventSourcedAggregateOrThrow(aggregate).Persisted((Changeset)job.Payload);
         }
 
-        private static void ValidateParallelBatchAppendOptions(ParallelBatchAppendOptions options)
-        {
-            if (options == null)
-            {
-                return;
-            }
-
-            if (options.BatchSize <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(options), options.BatchSize, "BatchSize must be greater than zero.");
-            }
-
-            if (options.MaxWriters <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(options), options.MaxWriters, "MaxWriters must be greater than zero.");
-            }
-        }
-
         private Task AppendWriteJobsAsync(
             WriteJob[] writeJobs,
-            ParallelBatchAppendOptions options,
+            (int BatchSize, int MaxWriters)? appendLimits,
             CancellationToken cancellationToken)
         {
-            if (options == null)
+            if (appendLimits is { } limits && limits.MaxWriters > 1 && writeJobs.Length > limits.BatchSize)
             {
-                return _persistence.AppendBatchAsync(writeJobs, cancellationToken);
+                var options = new ParallelBatchAppendOptions { BatchSize = limits.BatchSize, MaxWriters = limits.MaxWriters };
+                return _persistence.AppendBatchAsync(writeJobs, options, cancellationToken);
             }
 
-            var shouldUseParallelAppend = options.MaxWriters > 1 && writeJobs.Length > options.BatchSize;
-            return shouldUseParallelAppend
-                ? _persistence.AppendBatchAsync(writeJobs, options, cancellationToken)
-                : _persistence.AppendBatchAsync(writeJobs, cancellationToken);
+            return _persistence.AppendBatchAsync(writeJobs, cancellationToken);
         }
 
         private void PrepareAggregates(IEnumerable<IAggregate> aggregates, string operationId, Action<IHeadersAccessor> headers, List<WriteJob> writeJobs, Dictionary<string, IAggregate> aggregateByPartitionId, List<AggregateSaveResult> listOfAggregateSaveResult)

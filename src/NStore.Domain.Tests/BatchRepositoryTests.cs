@@ -1606,6 +1606,22 @@ namespace NStore.Domain.Tests
             Assert.Equal(ExpectedSplitBatchSizes, _trackingPersistence.ObservedBatchSizes.OrderBy(x => x).ToArray());
         }
 
+        [Theory]
+        [InlineData(100, 2)]
+        [InlineData(3, 1)]
+        public async Task SaveManyAsync_uses_initial_options_when_headers_callback_changes_them(int batchSize, int maxWriters)
+        {
+            var options = new ParallelBatchAppendOptions { BatchSize = 3, MaxWriters = 2 };
+            var result = await BatchRepository.SaveManyAsync(CreateChangedTickets(10), "change_options", _ =>
+            {
+                options.BatchSize = batchSize;
+                options.MaxWriters = maxWriters;
+            }, options);
+
+            Assert.True(result.Success);
+            Assert.Equal(ExpectedSplitBatchSizes, _trackingPersistence.ObservedBatchSizes.OrderBy(x => x).ToArray());
+        }
+
         private static List<IAggregate> CreateChangedTickets(int count)
         {
             var aggregates = new List<IAggregate>(count);
