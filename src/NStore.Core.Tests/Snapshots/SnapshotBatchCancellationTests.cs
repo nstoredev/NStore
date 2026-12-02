@@ -9,6 +9,68 @@ namespace NStore.Core.Tests.Snapshots
 {
     public class SnapshotBatchCancellationTests
     {
+        [Fact(Timeout = 10000)]
+        public Task get_many_should_wait_for_an_active_read_after_caller_cancellation()
+            => AssertReadIsDrainedAsync(cancelFromCaller: true);
+
+        [TwoProcessorFact(Timeout = 10000)]
+        public Task get_many_should_wait_for_an_active_read_after_another_partition_cancels()
+            => AssertReadIsDrainedAsync(cancelFromCaller: false);
+
+        private sealed class TwoProcessorFactAttribute : FactAttribute
+        {
+            public TwoProcessorFactAttribute()
+            {
+                if (Environment.ProcessorCount < 2)
+                    Skip = "The snapshot store processes only one partition at a time on a single processor.";
+            }
+        }
+
+        private static async Task AssertReadIsDrainedAsync(bool cancelFromCaller)
+        {
+            using var caller = new CancellationTokenSource();
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var store = new Mock<ISnapshotStore>();
+            store.Setup(s => s.GetLastAsync("active", It.IsAny<CancellationToken>()))
+                .Returns(async (string _, CancellationToken token) =>
+                {
+                    using var registration = token.Register(() => cancelled.TrySetResult(true));
+                    entered.SetResult(true);
+                    await release.Task;
+                    return (SnapshotInfo)null;
+                });
+            store.Setup(s => s.GetLastAsync("cancels", It.IsAny<CancellationToken>()))
+                .Returns(async () =>
+                {
+                    await entered.Task;
+                    throw new OperationCanceledException("Partition read cancelled");
+                });
+            await using var batch = new DefaultSnapshotBatchStore(store.Object);
+            var partitions = cancelFromCaller ? new[] { "active" } : new[] { "active", "cancels" };
+            var read = batch.GetManyAsync(partitions, caller.Token);
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                if (cancelFromCaller)
+                    caller.Cancel();
+                await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(read.IsCompleted);
+            }
+            finally
+            {
+                release.TrySetResult(true);
+            }
+
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => read.WaitAsync(TimeSpan.FromSeconds(5)));
+            if (cancelFromCaller)
+                Assert.Equal(caller.Token, error.CancellationToken);
+            else
+                Assert.False(caller.IsCancellationRequested);
+        }
+
         [Fact]
         public async Task get_many_should_cancel_the_other_partition_token_when_a_read_cancels()
         {

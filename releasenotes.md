@@ -1,15 +1,21 @@
 ## Unreleased
 
 - A reused lambda subscription clears `Failed` after a successful completion or consumer-requested stop. `LastError` and `FailedPosition` retain the most recent error for diagnostics.
-- A multipartition subscription starts once and completes after the whole read, including empty requests. InMemory also reports completion for a missing partition.
+- A multipartition subscription starts once and completes after the whole read, including empty requests. InMemory also reports completion for a missing partition. `OnNextAsync` callbacks are awaited serially within each read, including reads across partitions.
 - SQL Server global reads report SQL Server errors encountered while opening the database through the subscription after retries, allowing the poller to try again. A voluntary stop during a partition read reports the partition index to `StoppedAsync` across providers.
+- Global reads complete at zero for empty ranges or non-positive limits, and at the last delivered position otherwise. Cancellation reports the last delivered position, or zero before delivery. Empty polls preserve the poller's acknowledged checkpoint when notifying the subscription.
+- MongoDB global reads report the offending chunk position when payload deserialization fails, allowing polling to retry the failed chunk without replaying earlier successful deliveries.
 - A duplicate stream index now raises `DuplicateStreamIndexException` during a batch append. Duplicate operation IDs still return `null`. The decorator faults writes left unresolved when a batch finishes.
 - Synchronous disposal of `PersistenceBatchAppendDecorator` waits for accepted writes to drain and propagates shutdown errors. A stalled provider can block disposal indefinitely. To limit the wait, pass a cancellation token to `ShutdownAsync`. Cancellation ends that caller's wait while the shared shutdown continues.
 - SQLite now rolls back failed batch appends and reports the error to callers. An invalid stream index submitted through the batch decorator fails only that append. MongoDB batch retries preserve results for writes that already committed.
 - Repository loads now preserve tracked aggregates and their uncommitted changes. Overlapping reads of an aggregate return the fully loaded instance. Failed or cancelled reads no longer leave partial aggregates in the cache. Batch saves validate parallel options before writing and reconcile tracked state after failures.
+- Parallel batch appends on `netstandard2.0` now match modern targets when cancellation overlaps a writer failure. Caller cancellation takes precedence. If a writer fails and cancels its siblings, the caller receives the original failure. Snapshot reads receive the loop token and wait for active reads to finish before propagating cancellation.
+- A snapshot creation failure after events commit is logged and no longer interrupts reconciliation of the remaining aggregates in a batch save.
+- `DefaultSnapshotBatchStore.AddManyAsync` completes when snapshots are queued. Writes may still be pending. Await `DisposeAsync` to drain accepted snapshot writes. Concurrent disposal calls now await the same drain operation. Snapshot writes remain best effort.
 - In-memory persistence now releases locks correctly when simulated I/O fails or switches threads. Looking up a null operation ID returns no chunk.
 - Stopping the poller before its worker starts now signals shutdown completion.
-- Docker and CI tests now use the Azure SQL Database container. NuGet publishing uses trusted publishing.
+- MongoDB extension benchmarks cap jobs per call with the configurable `MaxJobsPerExtensionCall` limit (default `1000`), validating measured and warm-up counts before allocation. CSV output distinguishes append-call throughput from overall throughput.
+- Docker and CI tests now use the Azure SQL Database container. CI also exercises the `netstandard2.0` parallel-operation fallback. NuGet publishing uses trusted publishing.
 
 ## 1.4.0
 

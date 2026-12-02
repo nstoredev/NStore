@@ -36,8 +36,7 @@ namespace NStore.Core.Snapshots
         private readonly object _lifecycleLock = new object();
         private readonly Task _queueProcessor;
 
-        private bool _isDisposing;
-        private bool _isDisposed;
+        private Task _disposeTask;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="DefaultSnapshotBatchStore"/> class.
@@ -173,21 +172,24 @@ namespace NStore.Core.Snapshots
             return Task.CompletedTask;
         }
 
-        public async ValueTask DisposeAsync()
+        public ValueTask DisposeAsync()
         {
             GC.SuppressFinalize(this);
 
             lock (_lifecycleLock)
             {
-                if (_isDisposed || _isDisposing)
+                if (_disposeTask == null)
                 {
-                    return;
+                    _pendingSnapshotSignal.Release();
+                    _disposeTask = DrainAndDisposeAsync();
                 }
 
-                _isDisposing = true;
-                _pendingSnapshotSignal.Release();
+                return new ValueTask(_disposeTask);
             }
+        }
 
+        private async Task DrainAndDisposeAsync()
+        {
             try
             {
                 await _queueProcessor.ConfigureAwait(false);
@@ -198,11 +200,7 @@ namespace NStore.Core.Snapshots
             }
             finally
             {
-                lock (_lifecycleLock)
-                {
-                    _isDisposed = true;
-                    _pendingSnapshotSignal.Dispose();
-                }
+                _pendingSnapshotSignal.Dispose();
             }
         }
 
@@ -227,7 +225,7 @@ namespace NStore.Core.Snapshots
 
                 lock (_lifecycleLock)
                 {
-                    if (_isDisposing && _pendingSnapshotWrites.IsEmpty)
+                    if (_disposeTask != null && _pendingSnapshotWrites.IsEmpty)
                     {
                         return;
                     }
@@ -282,9 +280,9 @@ namespace NStore.Core.Snapshots
         private void ThrowIfDisposedOrDisposing()
         {
 #if NET8_0_OR_GREATER
-            ObjectDisposedException.ThrowIf(_isDisposed || _isDisposing, this);
+            ObjectDisposedException.ThrowIf(_disposeTask != null, this);
 #else
-            if (_isDisposed || _isDisposing)
+            if (_disposeTask != null)
             {
                 throw new ObjectDisposedException(nameof(DefaultSnapshotBatchStore));
             }
