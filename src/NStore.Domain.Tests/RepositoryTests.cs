@@ -379,9 +379,69 @@ namespace NStore.Domain.Tests
             Assert.Equal(1, network.ReadCount);
         }
 
+        [Fact]
+        public async Task clear_during_replay_returns_an_aggregate_that_can_be_saved()
+        {
+            var network = new PausedReadSimulator();
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions { NetworkSimulator = network });
+            await persistence.AppendAsync("Counter", 1, new Changeset(1, new object[] { new CounterIncremented() }));
+            var repo = new Repository(AggregateFactory, new StreamsFactory(persistence));
+
+            var loading = repo.GetByIdAsync<CounterAggregate>("Counter");
+            await network.ReadStarted.WaitAsync(TimeSpan.FromSeconds(10));
+            repo.Clear();
+            network.Resume();
+
+            var counter = await loading;
+            counter.Increment();
+            await repo.SaveAsync(counter, "increment");
+            Assert.Same(counter, await repo.GetByIdAsync<CounterAggregate>("Counter"));
+
+            var reloaded = await new Repository(AggregateFactory, new StreamsFactory(persistence))
+                .GetByIdAsync<CounterAggregate>("Counter");
+            Assert.Equal(2, reloaded.Version);
+        }
+
+        [Fact]
+        public async Task idempotent_append_during_replay_invalidates_tracking_and_allows_save()
+        {
+            var network = new PausedReadSimulator();
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions { NetworkSimulator = network });
+            var streams = new StreamsFactory(persistence);
+            var repo = new Repository(AggregateFactory, streams);
+            var ticket = Ticket.CreateNew("Ticket");
+            ticket.Sale();
+            await repo.SaveAsync(ticket, "sale");
+            await persistence.AppendAsync("Counter", 1, new Changeset(1, new object[] { new CounterIncremented() }));
+
+            var loading = repo.GetByIdAsync<CounterAggregate>("Counter");
+            try
+            {
+                await network.ReadStarted.WaitAsync(TimeSpan.FromSeconds(10));
+                ticket.DoSomething();
+                await repo.SaveAsync(ticket, "sale").WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                network.Resume();
+            }
+
+            var counter = await loading;
+            counter.Increment();
+            await repo.SaveAsync(counter, "increment");
+
+            var reloadedTicket = await repo.GetByIdAsync<Ticket>("Ticket");
+            Assert.NotSame(ticket, reloadedTicket);
+            Assert.Equal(1, reloadedTicket.Version);
+            var persisted = await new Repository(AggregateFactory, streams).GetByIdAsync<CounterAggregate>("Counter");
+            Assert.Equal(2, persisted.Version);
+        }
+
         private sealed class PausedReadSimulator : INetworkSimulator
         {
             private readonly TaskCompletionSource<long> _resume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource _readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            public Task ReadStarted => _readStarted.Task;
             private int _readCount;
             public int ReadCount => _readCount;
             public void Resume() => _resume.SetResult(0L);
@@ -389,6 +449,7 @@ namespace NStore.Domain.Tests
             public Task<long> WaitFast()
             {
                 Interlocked.Increment(ref _readCount);
+                _readStarted.TrySetResult();
                 return _resume.Task;
             }
 
