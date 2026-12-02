@@ -235,9 +235,11 @@ namespace NStore.Domain
             ParallelBatchAppendOptions parallelBatchAppendOptions = null,
             CancellationToken cancellationToken = default)
         {
-            (int BatchSize, int MaxWriters)? appendLimits = parallelBatchAppendOptions == null
-                ? null
-                : ParallelBatchAppendOptions.GetValidatedValues(parallelBatchAppendOptions);
+            (int BatchSize, int MaxWriters)? appendLimits = null;
+            if (parallelBatchAppendOptions != null)
+            {
+                appendLimits = ParallelBatchAppendOptions.GetValidatedValues(parallelBatchAppendOptions);
+            }
 
             if (!aggregates.Any())
             {
@@ -360,7 +362,11 @@ namespace NStore.Domain
             (int BatchSize, int MaxWriters)? appendLimits,
             CancellationToken cancellationToken)
         {
-            if (appendLimits is { } limits && limits.MaxWriters > 1 && writeJobs.Length > limits.BatchSize)
+            if (!appendLimits.HasValue)
+                return _persistence.AppendBatchAsync(writeJobs, cancellationToken);
+
+            var limits = appendLimits.Value;
+            if (limits.MaxWriters > 1 && writeJobs.Length > limits.BatchSize)
             {
                 var options = new ParallelBatchAppendOptions { BatchSize = limits.BatchSize, MaxWriters = limits.MaxWriters };
                 return _persistence.AppendBatchAsync(writeJobs, options, cancellationToken);
