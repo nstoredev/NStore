@@ -13,7 +13,7 @@
 - A snapshot creation failure after events commit is logged and no longer interrupts reconciliation of the remaining aggregates in a batch save.
 - `DefaultSnapshotBatchStore.AddManyAsync` completes when snapshots are queued. Writes may still be pending. Await `DisposeAsync` to drain accepted snapshot writes. Concurrent disposal calls now await the same drain operation. Snapshot writes remain best effort.
 - In-memory persistence now releases locks correctly when simulated I/O fails or switches threads. Looking up a null operation ID returns no chunk.
-- Stopping the poller before its worker starts now signals shutdown completion.
+- Stopping the poller before its worker starts now signals shutdown completion. The new `PollingClient.Start(Action<Exception>)` overload reports a terminal worker error once. Voluntary shutdown and recoverable subscription errors leave the callback silent. The parameterless `Start()` remains available.
 - MongoDB extension benchmarks cap jobs per call with the configurable `MaxJobsPerExtensionCall` limit (default `1000`), validating measured and warm-up counts before allocation. CSV output distinguishes append-call throughput from overall throughput. Both MongoDB batch benchmarks now have a four-minute timeout per test.
 - Docker and CI tests now use the Azure SQL Database container. CI also exercises the `netstandard2.0` parallel-operation fallback. NuGet publishing uses trusted publishing.
 
