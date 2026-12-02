@@ -10,7 +10,9 @@ using System.Collections.Generic;
 #if NET8_0_OR_GREATER
 using System.Collections.Frozen;
 #endif
+using System.Diagnostics;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -43,6 +45,31 @@ namespace NStore.Persistence.Mongo
         private readonly IMongoPayloadSerializer _mongoPayloadSerializer;
         private readonly MongoPersistenceOptions _options;
         private readonly INStoreLogger _logger;
+        private readonly ConditionalWeakTable<ISubscription, GlobalReadFailure> _globalReadFailures = new();
+
+        private sealed class GlobalReadFailure
+        {
+            private readonly Stopwatch _sinceLastLog = new();
+            private long _position;
+            private Type _type;
+            private string _message;
+
+            public bool ShouldLog(long position, Exception error, TimeSpan interval)
+            {
+                lock (_sinceLastLog)
+                {
+                    if (_position == position && _type == error.GetType() && _message == error.Message &&
+                        _sinceLastLog.Elapsed < interval)
+                        return false;
+
+                    _position = position;
+                    _type = error.GetType();
+                    _message = error.Message;
+                    _sinceLastLog.Restart();
+                    return true;
+                }
+            }
+        }
 
         private long _sequence = 0;
 
@@ -649,14 +676,14 @@ namespace NStore.Persistence.Mongo
         /// <param name="broadcastPosition"></param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
-        private async Task PushToSubscriber(
+        private async Task<bool> PushToSubscriber(
             long start,
             ISubscription subscription,
             FindOptions<TChunk> options,
             FilterDefinition<TChunk> filter,
             bool broadcastPosition,
             CancellationToken cancellationToken,
-            bool recoverGlobalRead = false)
+            bool globalRead = false)
         {
             long positionOrIndex = 0;
             long delivered = 0;
@@ -681,14 +708,14 @@ namespace NStore.Persistence.Mongo
                             if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
                             {
                                 await subscription.StoppedAsync(positionOrIndex).ConfigureAwait(false);
-                                return;
+                                return true;
                             }
                             delivered++;
                         }
                         fetchingBatch = true;
                     }
                 }
-                catch (Exception ex) when (recoverGlobalRead && fetchingBatch &&
+                catch (Exception ex) when (globalRead && fetchingBatch &&
                     (ex is FormatException || ex is BsonSerializationException))
                 {
                     // The failed batch delivered nothing. Resume after the last successful
@@ -715,13 +742,14 @@ namespace NStore.Persistence.Mongo
                             if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
                             {
                                 await subscription.StoppedAsync(positionOrIndex).ConfigureAwait(false);
-                                return;
+                                return true;
                             }
                         }
                     }
                 }
 
                 await subscription.CompletedAsync(positionOrIndex).ConfigureAwait(false);
+                return true;
             }
             catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -729,11 +757,18 @@ namespace NStore.Persistence.Mongo
                     positionOrIndex,
                     ex.Message);
                 await subscription.StoppedAsync(positionOrIndex).ConfigureAwait(false);
+                return false;
             }
             catch (Exception e)
             {
-                _logger.LogError($"Error During PushToSubscriber: {e.Message}.\n{e.StackTrace}");
+                var interval = _options.RepeatedGlobalReadErrorLogInterval;
+                if (!globalRead || interval <= TimeSpan.Zero ||
+                    _globalReadFailures.GetOrCreateValue(subscription).ShouldLog(positionOrIndex, e, interval))
+                {
+                    _logger.LogError("Error during PushToSubscriber at {PositionOrIndex}: {Error}", positionOrIndex, e);
+                }
                 await subscription.OnErrorAsync(positionOrIndex, e).ConfigureAwait(false);
+                return false;
             }
         }
 
@@ -843,8 +878,10 @@ namespace NStore.Persistence.Mongo
             }
             ConfigureFindOptions(options);
 
-            await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken, recoverGlobalRead: true)
+            bool succeeded = await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken, globalRead: true)
                 .ConfigureAwait(false);
+            if (succeeded && _globalReadFailures.TryGetValue(subscription, out _))
+                _globalReadFailures.Remove(subscription);
         }
 
         public async Task<long> ReadLastPositionAsync(CancellationToken cancellationToken)

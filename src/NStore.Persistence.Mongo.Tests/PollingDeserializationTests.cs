@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using MongoDB.Driver.Core.Events;
+using NStore.Core.Logging;
 using NStore.Core.Persistence;
 using NStore.Persistence.Tests;
 using Xunit;
@@ -13,6 +14,22 @@ namespace NStore.Persistence.Mongo.Tests;
 
 public class PollingDeserializationTests : BasePersistenceTest
 {
+    private sealed class ErrorLogger : INStoreLoggerFactory, INStoreLogger
+    {
+        public int Count { get; private set; }
+        public INStoreLogger CreateLogger(string categoryName) => this;
+        public void LogError(string message, params object[] args) => Count++;
+        public bool IsDebugEnabled => false;
+        public bool IsInformationEnabled => false;
+        public bool IsWarningEnabled => false;
+        public void LogDebug(string message, params object[] args) { }
+        public void LogInformation(string message, params object[] args) { }
+        public void LogWarning(string message, params object[] args) { }
+        public IDisposable BeginScope<TState>(TState state) => NStoreNullLogger.Instance.BeginScope(state);
+    }
+
+    private readonly ErrorLogger _errorLog = new();
+    private MongoPersistenceOptions _mongoOptions;
     private sealed class PayloadSerializer : IMongoPayloadSerializer
     {
         public bool RejectReads { get; set; }
@@ -28,7 +45,9 @@ public class PollingDeserializationTests : BasePersistenceTest
 
     protected override IMongoPersistence CreatePersistence(MongoPersistenceOptions options)
     {
+        _mongoOptions = options;
         _serializer = new PayloadSerializer();
+        options.LoggerFactory = _errorLog;
         options.MongoPayloadSerializer = _serializer;
         options.CursorBatchSize = 2;
         options.CustomizePartitionClientSettings = settings => settings.ClusterConfigurator = cluster =>
@@ -128,6 +147,105 @@ public class PollingDeserializationTests : BasePersistenceTest
         Assert.Single(_findLimits);
         Assert.Same(failure, subscription.LastError);
         Assert.Equal(chunk.Position, subscription.FailedPosition);
+    }
+
+    [Fact]
+    public async Task repeated_polls_report_every_failure_but_log_once_per_poller()
+    {
+        var good = await Store.AppendAsync("stream", 1, "good");
+        var bad = await Store.AppendAsync("stream", 2, "bad");
+        await SetUnknownPayloadType(bad.Position);
+
+        var errors = new List<(long Position, Exception Error)>();
+        var deliveries = new List<long>();
+        var subscription = new LambdaSubscription(chunk =>
+        {
+            deliveries.Add(chunk.Position);
+            return Subscription.Continue;
+        })
+        {
+            OnError = (position, error) =>
+            {
+                errors.Add((position, error));
+                return Task.CompletedTask;
+            }
+        };
+        var poller = new PollingClient(Store, 0, subscription, LoggerFactory);
+
+        for (int attempt = 0; attempt < 5; attempt++)
+            await poller.Poll();
+
+        Assert.Equal(1, _errorLog.Count);
+        Assert.Equal(5, errors.Count);
+        Assert.All(errors, reported =>
+        {
+            Assert.Equal(bad.Position, reported.Position);
+            Assert.IsType<FormatException>(reported.Error);
+        });
+        Assert.True(subscription.Failed);
+        Assert.Equal(good.Position, poller.Position);
+        Assert.Equal(new[] { good.Position }, deliveries);
+
+        var otherPoller = new PollingClient(Store, good.Position, EmptySubscription, LoggerFactory);
+        await otherPoller.Poll();
+        Assert.Equal(2, _errorLog.Count);
+
+        var chunks = GetCollection<MongoChunk>();
+        var documents = chunks.Database.GetCollection<BsonDocument>(chunks.CollectionNamespace.CollectionName);
+        await documents.UpdateOneAsync(Builders<BsonDocument>.Filter.Eq("_id", bad.Position),
+            Builders<BsonDocument>.Update.Set("Payload", "repaired"));
+        await poller.Poll();
+
+        Assert.False(subscription.Failed);
+        Assert.Equal(bad.Position, poller.Position);
+        Assert.Equal(new[] { good.Position, bad.Position }, deliveries);
+        Assert.Equal(5, errors.Count);
+        Assert.Equal(2, _errorLog.Count);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(30)]
+    public async Task same_failure_can_be_logged_again_after_the_configured_interval(int milliseconds)
+    {
+        _mongoOptions.RepeatedGlobalReadErrorLogInterval = TimeSpan.FromMilliseconds(milliseconds);
+        var chunk = await Store.AppendAsync("stream", 1, "payload");
+        _serializer.RejectReads = true;
+        var subscription = EmptySubscription;
+
+        await Store.ReadAllAsync(chunk.Position, subscription, 1);
+        await Task.Delay(TimeSpan.FromMilliseconds(milliseconds));
+        await Store.ReadAllAsync(chunk.Position, subscription, 1);
+
+        Assert.Equal(2, _errorLog.Count);
+    }
+
+    [Fact]
+    public async Task a_changed_failure_or_a_recurrence_after_recovery_is_logged_immediately()
+    {
+        var first = await Store.AppendAsync("stream", 1, "first");
+        var second = await Store.AppendAsync("stream", 2, "second");
+        Exception failure = new FormatException("invalid");
+        var subscription = new LambdaSubscription(_ =>
+            failure == null ? Subscription.Continue : throw failure);
+
+        await Store.ReadAllAsync(first.Position, subscription, 1);
+        await Store.ReadAllAsync(second.Position, subscription, 1);
+        Assert.Equal(2, _errorLog.Count);
+
+        failure = new InvalidOperationException("invalid");
+        await Store.ReadAllAsync(second.Position, subscription, 1);
+        Assert.Equal(3, _errorLog.Count);
+
+        failure = new InvalidOperationException("unavailable");
+        await Store.ReadAllAsync(second.Position, subscription, 1);
+        Assert.Equal(4, _errorLog.Count);
+
+        failure = null;
+        await Store.ReadAllAsync(second.Position, subscription, 1);
+        failure = new InvalidOperationException("unavailable");
+        await Store.ReadAllAsync(second.Position, subscription, 1);
+        Assert.Equal(5, _errorLog.Count);
     }
 
     private async Task SetUnknownPayloadType(long position)

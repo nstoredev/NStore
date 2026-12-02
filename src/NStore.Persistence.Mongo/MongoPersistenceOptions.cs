@@ -8,6 +8,13 @@ namespace NStore.Persistence.Mongo
     {
         public INStoreLoggerFactory LoggerFactory { get; set; }
 
+        /// <summary>
+        /// Minimum time between logs for consecutive failures at the same global position with the
+        /// same exception type and message, per subscription. Defaults to five minutes.
+        /// Set to zero or less to log every attempt. OnErrorAsync is called for every failure.
+        /// </summary>
+        public TimeSpan RepeatedGlobalReadErrorLogInterval { get; set; } = TimeSpan.FromMinutes(5);
+
         public string PartitionsConnectionString { get; set; }
         public string PartitionsCollectionName { get; set; } = "chunks";
 
