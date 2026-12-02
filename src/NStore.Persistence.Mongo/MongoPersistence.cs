@@ -1442,8 +1442,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
             {
                 try
                 {
-                    await _chunks
-                        .InsertManyAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
+                    await InsertBatchAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
                         .ConfigureAwait(false);
 
                     // All succeeded, mark all jobs as committed
@@ -1506,6 +1505,30 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                         failedJob.Failed(WriteJob.WriteResult.Failed);
                     }
 
+                    if (e.WriteConcernError != null || e.UnprocessedRequests.Count != 0)
+                    {
+                        if (e.WriteConcernError == null && e.Result?.IsAcknowledged == true)
+                        {
+                            var processedPositions = new HashSet<long>(e.Result.ProcessedRequests
+                                .OfType<InsertOneModel<TChunk>>()
+                                .Select(request => request.Document.Position));
+                            foreach (var job in writeJobs)
+                            {
+                                if (!failedJobs.Contains(job) && processedPositions.Contains(job.Position))
+                                {
+                                    job.Succeeded();
+                                }
+                            }
+                        }
+
+                        // Surface known position conflicts before propagating the unresolved batch outcome.
+                        foreach (var job in jobsToRetry)
+                        {
+                            job.Failed(WriteJob.WriteResult.DuplicatedPosition);
+                        }
+                        throw;
+                    }
+
                     // Mark successfully written chunks
                     for (var i = 0; i < writeJobs.Count; i++)
                     {
@@ -1540,6 +1563,11 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                 _logger.LogError($"Error During AppendBatchAsync. Reached maximum retry limit of {_options.BatchAppendMaxRetries}. Failed jobs: {failedJobsCount}");
                 throw new BatchRetryLimitExceededException(retry, _options.BatchAppendMaxRetries, failedJobsCount);
             }
+        }
+
+        internal virtual Task InsertBatchAsync(TChunk[] chunks, InsertManyOptions options, CancellationToken cancellationToken)
+        {
+            return _chunks.InsertManyAsync(chunks, options, cancellationToken);
         }
 
         private async Task PrepareNewLoopData(List<WriteJob> jobsToRetry, CancellationToken cancellationToken)
