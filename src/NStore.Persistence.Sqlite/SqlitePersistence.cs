@@ -88,6 +88,7 @@ namespace NStore.Persistence.Sqlite
             {
                 while (readcount < limit)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     IList<IChunk> buffer = null;
 
                     using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
