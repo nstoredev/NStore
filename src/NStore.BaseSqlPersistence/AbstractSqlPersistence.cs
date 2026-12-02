@@ -343,6 +343,23 @@ namespace NStore.BaseSqlPersistence
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        protected static async Task<AbstractSqlContext> OpenSubscriptionContextAsync(
+            Func<CancellationToken, Task<AbstractSqlContext>> openContext,
+            long start,
+            ISubscription subscription,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await openContext(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await CompleteEmptySubscription(start, subscription, cancellationToken).ConfigureAwait(false);
+                return null;
+            }
+        }
+
         protected async Task ScanRange(
             string partitionId,
             long lowerIndexInclusive,
@@ -365,19 +382,9 @@ namespace NStore.BaseSqlPersistence
                 limit: limit,
                 descending: descending);
 
-            AbstractSqlContext openedContext;
-            try
-            {
-                openedContext = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                // Cancellation can arrive before PushToSubscriber has sent the start callback.
-                await CompleteEmptySubscription(start, subscription, cancellationToken).ConfigureAwait(false);
-                return;
-            }
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, start, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
 
-            using var context = openedContext;
             using var command = context.CreateCommand(sql);
             context.AddParam(command, "@PartitionId", partitionId);
 
@@ -429,7 +436,9 @@ namespace NStore.BaseSqlPersistence
                 upperIndexInclusive: upperIndexInclusive,
                 descending: descending);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            var start = descending ? upperIndexInclusive : lowerIndexInclusive;
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, start, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
             using var command = context.CreateCommand(sql);
             int i = 1;
             foreach (var id in partitionIdsList)
@@ -447,7 +456,7 @@ namespace NStore.BaseSqlPersistence
                 context.AddParam(command, "@upperIndexInclusive", upperIndexInclusive);
             }
 
-            await PushToSubscriber(command, descending ? upperIndexInclusive : lowerIndexInclusive,
+            await PushToSubscriber(command, start,
                     subscription, false, cancellationToken)
                 .ConfigureAwait(false);
         }
@@ -549,7 +558,8 @@ namespace NStore.BaseSqlPersistence
             var sql = Options.GetRangeMultiplePartitionWithRangesSelectChunksSql(requests);
             var startIndex = requests.Min(r => r.FromPartitionIndexInclusive);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, startIndex, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
             using var command = context.CreateCommand(sql);
 
             for (int i = 0; i < requests.Count; i++)
@@ -637,7 +647,8 @@ namespace NStore.BaseSqlPersistence
             var sql = Options.GetRangeMultiplePartitionWithRangesSelectChunksSqlBackward(requests);
             var startIndex = requests.Max(r => r.ToPartitionIndexInclusive);
 
-            using var context = await Options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+            using var context = await OpenSubscriptionContextAsync(Options.GetContextAsync, startIndex, subscription, cancellationToken).ConfigureAwait(false);
+            if (context == null) return;
             using var command = context.CreateCommand(sql);
 
             for (int i = 0; i < requests.Count; i++)
