@@ -159,7 +159,7 @@ namespace NStore.Core.Persistence
 
             while (!_stopped)
             {
-                await Task.Delay(100).ConfigureAwait(false);
+                await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
             }
         }
 
@@ -214,7 +214,7 @@ namespace NStore.Core.Persistence
                 {
                     _logger.LogError("Error in polling worker failure callback: {Error}", callbackError);
                 }
-            });
+            }, CancellationToken.None); // The worker must run its finally even if Stop has already cancelled the token.
         }
 
         public async Task Poll(int timeoutInMilliseconds)

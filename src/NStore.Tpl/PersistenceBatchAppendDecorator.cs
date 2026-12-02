@@ -56,7 +56,7 @@ namespace NStore.Tpl
                 catch (OperationCanceledException) when (_cts.IsCancellationRequested)
                 {
                 }
-            });
+            }, CancellationToken.None); // Shutdown awaits the flush loop even when cancellation precedes startup.
 
             _processor = new ActionBlock<AsyncWriteJob[]>
             (
@@ -349,7 +349,7 @@ namespace NStore.Tpl
         /// </summary>
         protected virtual async ValueTask DisposeAsyncCore()
         {
-            await ShutdownAsync().ConfigureAwait(false);
+            await ShutdownAsync(CancellationToken.None).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -360,7 +360,7 @@ namespace NStore.Tpl
         {
             if (disposing)
             {
-                ShutdownAsync().GetAwaiter().GetResult();
+                ShutdownAsync(CancellationToken.None).GetAwaiter().GetResult();
             }
         }
 
