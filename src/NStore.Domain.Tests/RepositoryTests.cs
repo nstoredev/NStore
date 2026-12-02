@@ -437,6 +437,105 @@ namespace NStore.Domain.Tests
             Assert.Equal(2, persisted.Version);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task clear_during_first_save_keeps_the_committed_instance_tracked(bool pauseDuringOpen)
+        {
+            using var pause = new ManualResetEventSlim();
+            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstSave = Ticket.CreateNew("first");
+            firstSave.Sale();
+            var repo = new StreamOpeningRepository(AggregateFactory, Streams);
+            void Pause()
+            {
+                reached.TrySetResult();
+                if (!pause.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException();
+            }
+
+            if (pauseDuringOpen) repo.OnOpen = Pause;
+            var saving = Task.Run(() => repo.SaveAsync(firstSave, "sale", _ =>
+            {
+                if (!pauseDuringOpen) Pause();
+            }));
+            Task<Ticket> concurrentRead;
+            try
+            {
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                repo.Clear();
+                concurrentRead = repo.GetByIdAsync<Ticket>("first");
+            }
+            finally
+            {
+                pause.Set();
+            }
+
+            await saving.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Same(firstSave, await concurrentRead.WaitAsync(TimeSpan.FromSeconds(10)));
+            firstSave.DoSomething();
+            await repo.SaveAsync(firstSave, "second");
+            var reloaded = await new Repository(AggregateFactory, Streams).GetByIdAsync<Ticket>("first");
+            Assert.Equal(2, reloaded.Version);
+            repo.Clear();
+            Assert.NotSame(firstSave, await repo.GetByIdAsync<Ticket>("first"));
+        }
+
+        [Fact]
+        public async Task clear_during_failed_first_save_removes_the_pending_aggregate()
+        {
+            var repo = new Repository(AggregateFactory, Streams);
+            var ticket = Ticket.CreateNew("first");
+            ticket.Sale();
+            var failure = new InvalidOperationException("header failure");
+
+            var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => repo.SaveAsync(ticket, "sale", _ =>
+            {
+                repo.Clear();
+                // Header callbacks may synchronously load the aggregate being saved.
+                var read = repo.GetByIdAsync<Ticket>("first");
+                Assert.True(read.IsCompletedSuccessfully);
+                Assert.Same(ticket, read.GetAwaiter().GetResult());
+                throw failure;
+            }));
+
+            Assert.Same(failure, thrown);
+            var reloaded = await repo.GetByIdAsync<Ticket>("first");
+            Assert.NotSame(ticket, reloaded);
+            Assert.Equal(0, reloaded.Version);
+            Assert.False(reloaded.IsDirty);
+            Assert.False(reloaded.ExposedStateForTest.HasBeenSold);
+        }
+
+        [Fact]
+        public async Task protected_open_stream_preserves_version_until_clear()
+        {
+            var repo = new StreamOpeningRepository(AggregateFactory, Streams);
+            var first = repo.OpenForCaller("stream");
+            await first.ReadAsync(new Recorder(), 0, long.MaxValue, CancellationToken.None);
+            var reopened = repo.OpenForCaller("stream");
+            var chunk = await reopened.AppendAsync("payload", "operation", CancellationToken.None);
+            Assert.Equal(1, chunk.Index);
+            Assert.Same(first, reopened);
+            repo.Clear();
+            Assert.NotSame(first, repo.OpenForCaller("stream"));
+        }
+
+        private sealed class StreamOpeningRepository : Repository
+        {
+            public Action OnOpen { get; set; }
+            public StreamOpeningRepository(IAggregateFactory factory, IStreamsFactory streams) : base(factory, streams) { }
+
+            public IStream OpenForCaller(string id) => OpenStream(id);
+
+            protected override IStream OpenStream(string streamId)
+            {
+                var onOpen = OnOpen;
+                OnOpen = null;
+                onOpen?.Invoke();
+                return base.OpenStream(streamId);
+            }
+        }
+
         private sealed class PausedReadSimulator : INetworkSimulator
         {
             private readonly TaskCompletionSource<long> _resume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);

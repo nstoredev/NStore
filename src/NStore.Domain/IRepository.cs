@@ -20,8 +20,8 @@ namespace NStore.Domain
         Task SaveAsync(IAggregate aggregate, string operationId, Action<IHeadersAccessor> headers, CancellationToken cancellationToken);
 
         /// <summary>
-        /// Clear all internal identity maps, you need to reload aggregates
-        /// to be able to save again. <br />
+        /// Clears tracked aggregates. Reload them before saving again.
+        /// An aggregate whose first save is in progress remains tracked if that save commits. <br />
         /// Useful if you got a concurrency exception and you need to reload
         /// the aggregate to retry.
         /// </summary>
