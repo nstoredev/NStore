@@ -86,7 +86,7 @@ namespace NStore.Persistence.Sqlite
 
             try
             {
-                while (true)
+                while (readcount < limit)
                 {
                     IList<IChunk> buffer = null;
 
@@ -101,12 +101,12 @@ namespace NStore.Persistence.Sqlite
 
                     if (buffer.Count == 0)
                     {
-                        await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
-                        return;
+                        break;
                     }
 
                     foreach (var chunk in buffer)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         readcount++;
 
                         attemptedPosition = chunk.Position;
@@ -120,13 +120,15 @@ namespace NStore.Persistence.Sqlite
 
                         if (readcount == limit)
                         {
-                            await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
-                            return;
+                            break;
                         }
                     }
 
                     fromPositionInclusive = acknowledgedPosition + 1;
                 }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
