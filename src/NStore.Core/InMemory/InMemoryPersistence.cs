@@ -404,8 +404,8 @@ namespace NStore.Core.InMemory
                     return true;
                 }
 
-                Position = chunk.Index;
                 var cont = await _inner.OnNextAsync(chunk).ConfigureAwait(false);
+                Position = chunk.Index;
                 if (!cont)
                 {
                     ShouldStop = true;
@@ -421,9 +421,8 @@ namespace NStore.Core.InMemory
 
             public Task StoppedAsync(long indexOrPosition)
             {
-                Position = indexOrPosition;
                 ShouldStop = true;
-                return _inner.StoppedAsync(indexOrPosition);
+                return _inner.StoppedAsync(Position);
             }
 
             public Task OnErrorAsync(long indexOrPosition, Exception ex)

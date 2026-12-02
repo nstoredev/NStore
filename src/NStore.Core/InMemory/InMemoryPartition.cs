@@ -131,7 +131,8 @@ namespace NStore.Core.InMemory
             IEnumerable<MemoryChunk> chunks,
             CancellationToken cancellationToken)
         {
-            long index = 0;
+            long attemptedIndex = 0;
+            long acknowledgedIndex = 0;
 
             await subscription.OnStartAsync(start).ConfigureAwait(false);
 
@@ -140,27 +141,30 @@ namespace NStore.Core.InMemory
                 cancellationToken.ThrowIfCancellationRequested();
                 foreach (var chunk in chunks)
                 {
-                    index = chunk.Index;
+                    attemptedIndex = chunk.Index;
                     await _networkSimulator.WaitFast().ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    if (!await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false))
+                    var shouldContinue = await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false);
+                    acknowledgedIndex = attemptedIndex;
+                    if (!shouldContinue)
                     {
-                        await subscription.StoppedAsync(index).ConfigureAwait(false);
+                        await subscription.StoppedAsync(acknowledgedIndex).ConfigureAwait(false);
                         return;
                     }
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                await subscription.CompletedAsync(index).ConfigureAwait(false);
+                await subscription.CompletedAsync(acknowledgedIndex).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(index).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedIndex).ConfigureAwait(false);
                 return;
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(index, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedIndex, e).ConfigureAwait(false);
                 return;
             }
         }
