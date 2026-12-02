@@ -1040,6 +1040,64 @@ namespace NStore.Persistence.Tests
         }
 
         [Theory]
+        [InlineData(2, 0)]
+        [InlineData(3, 2)]
+        public async Task cancelled_global_delivery_reports_last_acknowledged_position(long cancelAt, long expectedStop)
+        {
+            await Store.AppendAsync("a", 1, "previous checkpoint");
+            await Store.AppendAsync("a", 2, "second");
+            await Store.AppendAsync("a", 3, "third");
+            using var cancellation = new CancellationTokenSource();
+            var deliveries = new List<long>();
+            var stops = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                if (chunk.Position != cancelAt)
+                    return Subscription.Continue;
+
+                cancellation.Cancel();
+                return Task.FromCanceled<bool>(cancellation.Token);
+            })
+            {
+                OnStop = position => { stops.Add(position); return Task.CompletedTask; }
+            };
+
+            await Store.ReadAllAsync(2, subscription, 2, cancellation.Token);
+
+            Assert.Equal(cancelAt == 2 ? new[] { 2L } : new[] { 2L, 3L }, deliveries);
+            Assert.Equal(expectedStop, Assert.Single(stops));
+            Assert.Null(subscription.LastError);
+        }
+
+        [Fact]
+        public async Task poller_stopped_at_a_hole_reports_the_saved_checkpoint()
+        {
+            var checkpoint = await Store.AppendAsync("a", 1, "first");
+            await Store.AppendAsync("a", 2, "missing");
+            var next = await Store.AppendAsync("a", 3, "after hole");
+            await Store.DeleteAsync("a", 2, 2);
+            var stops = new List<long>();
+            var deliveries = new List<long>();
+            var subscription = new LambdaSubscription(chunk =>
+            {
+                deliveries.Add(chunk.Position);
+                return Subscription.Continue;
+            })
+            {
+                OnStop = position => { stops.Add(position); return Task.CompletedTask; }
+            };
+            var poller = new PollingClient(Store, checkpoint.Position, subscription, LoggerFactory) { HoleDetectionTimeout = 0 };
+
+            await poller.Poll();
+
+            Assert.NotEmpty(stops);
+            Assert.All(stops, position => Assert.Equal(checkpoint.Position, position));
+            Assert.Equal(next.Position, Assert.Single(deliveries));
+            Assert.Equal(next.Position, poller.Position);
+        }
+
+        [Theory]
         [InlineData(2, 1, false)]
         [InlineData(long.MaxValue, 1, false)]
         [InlineData(1, 0, false)]

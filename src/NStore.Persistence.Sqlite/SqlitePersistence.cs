@@ -80,7 +80,8 @@ namespace NStore.Persistence.Sqlite
             var sql = _options.GetReadAllChunksSql(top);
 
             await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
-            long lastPosition = 0;
+            long attemptedPosition = 0;
+            long acknowledgedPosition = 0;
             int readcount = 0;
 
             try
@@ -100,7 +101,7 @@ namespace NStore.Persistence.Sqlite
 
                     if (buffer.Count == 0)
                     {
-                        await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
+                        await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
                         return;
                     }
 
@@ -108,30 +109,32 @@ namespace NStore.Persistence.Sqlite
                     {
                         readcount++;
 
-                        lastPosition = chunk.Position;
-                        if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
+                        attemptedPosition = chunk.Position;
+                        var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                        acknowledgedPosition = attemptedPosition;
+                        if (!shouldContinue)
                         {
-                            await subscription.StoppedAsync(chunk.Position).ConfigureAwait(false);
+                            await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
                             return;
                         }
 
                         if (readcount == limit)
                         {
-                            await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
+                            await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
                             return;
                         }
                     }
 
-                    fromPositionInclusive = lastPosition + 1;
+                    fromPositionInclusive = acknowledgedPosition + 1;
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(lastPosition).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(lastPosition, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedPosition, e).ConfigureAwait(false);
             }
         }
 

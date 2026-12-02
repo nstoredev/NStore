@@ -131,7 +131,8 @@ namespace NStore.BaseSqlPersistence
             bool broadcastPosition,
             CancellationToken cancellationToken)
         {
-            long indexOrPosition = 0;
+            long attemptedIndexOrPosition = 0;
+            long acknowledgedIndexOrPosition = 0;
             await subscription.OnStartAsync(start).ConfigureAwait(false);
 
             try
@@ -141,25 +142,27 @@ namespace NStore.BaseSqlPersistence
                     while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                     {
                         var chunk = ReadChunk(reader);
-                        indexOrPosition = broadcastPosition ? chunk.Position : chunk.Index;
+                        attemptedIndexOrPosition = broadcastPosition ? chunk.Position : chunk.Index;
 
-                        if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
+                        var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                        acknowledgedIndexOrPosition = attemptedIndexOrPosition;
+                        if (!shouldContinue)
                         {
-                            await subscription.StoppedAsync(indexOrPosition).ConfigureAwait(false);
+                            await subscription.StoppedAsync(acknowledgedIndexOrPosition).ConfigureAwait(false);
                             return;
                         }
                     }
                 }
 
-                await subscription.CompletedAsync(indexOrPosition).ConfigureAwait(false);
+                await subscription.CompletedAsync(acknowledgedIndexOrPosition).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(indexOrPosition).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedIndexOrPosition).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(indexOrPosition, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedIndexOrPosition, e).ConfigureAwait(false);
             }
         }
 
