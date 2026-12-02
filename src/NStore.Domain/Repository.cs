@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using NStore.Core.Persistence;
@@ -12,9 +13,18 @@ namespace NStore.Domain
     {
         private readonly IAggregateFactory _factory;
         private readonly IStreamsFactory _streams;
-        private readonly ConcurrentDictionary<string, IStream> _openedStreams = new ConcurrentDictionary<string, IStream>();
-        private readonly ConcurrentDictionary<string, IAggregate> _trackingAggregates = new ConcurrentDictionary<string, IAggregate>();
-        private readonly ConcurrentDictionary<string, SemaphoreSlim> _loadLocks = new ConcurrentDictionary<string, SemaphoreSlim>();
+        private sealed class TrackingEntry
+        {
+            public readonly SemaphoreSlim Gate = new SemaphoreSlim(1, 1);
+            public IStream BaseStream;
+            public IStream Stream;
+            public volatile IAggregate Aggregate;
+        }
+
+        private volatile ConcurrentDictionary<string, TrackingEntry> _tracking = new ConcurrentDictionary<string, TrackingEntry>();
+        // Clear preserves entries whose first append is still deciding which instance owns the stream.
+        // This lock protects the reservation and the map swap, never user callbacks or I/O.
+        private readonly Dictionary<string, TrackingEntry> _firstSaves = new Dictionary<string, TrackingEntry>();
         private readonly ISnapshotStore _snapshots;
         public bool PersistEmptyChangeset { get; set; } = false;
 
@@ -42,32 +52,40 @@ namespace NStore.Domain
 
         public async Task<IAggregate> GetByIdAsync(Type aggregateType, string id, CancellationToken cancellationToken)
         {
-            if (_trackingAggregates.TryGetValue(id, out IAggregate aggregate))
+            while (true)
             {
-                return aggregate;
-            }
-
-            // OptimisticConcurrencyStream keeps a mutable version while replaying events.
-            // Only one load per id can safely read it and publish the hydrated aggregate.
-            var loadLock = _loadLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1));
-            await loadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try
-            {
-                if (_trackingAggregates.TryGetValue(id, out aggregate))
+                var generation = _tracking;
+                var entry = generation.GetOrAdd(id, _ => new TrackingEntry());
+                var aggregate = entry.Aggregate;
+                if (aggregate != null && IsCurrent(id, entry))
                 {
                     return aggregate;
                 }
 
-                aggregate = await LoadAsync(aggregateType, id, cancellationToken).ConfigureAwait(false);
-                return _trackingAggregates.GetOrAdd(id, aggregate);
-            }
-            finally
-            {
-                loadLock.Release();
+                await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    if (!IsCurrent(id, entry)) continue;
+                    if (entry.Aggregate == null)
+                    {
+                        var stream = OpenStream(id);
+                        if (!IsCurrent(id, entry)) continue;
+                        aggregate = await LoadAsync(aggregateType, id, stream, cancellationToken).ConfigureAwait(false);
+                        if (!IsCurrent(id, entry)) continue;
+                        entry.Stream = stream;
+                        entry.Aggregate = aggregate;
+                    }
+
+                    return entry.Aggregate;
+                }
+                finally
+                {
+                    entry.Gate.Release();
+                }
             }
         }
 
-        private async Task<IAggregate> LoadAsync(Type aggregateType, string id, CancellationToken cancellationToken)
+        private async Task<IAggregate> LoadAsync(Type aggregateType, string id, IStream stream, CancellationToken cancellationToken)
         {
             var aggregate = _factory.Create(aggregateType);
             var persister = (IEventSourcedAggregate) aggregate;
@@ -96,8 +114,6 @@ namespace NStore.Domain
                     throw new AggregateAlreadyInitializedException(aggregateType, id);
                 }
             }
-
-            var stream = OpenStream(id);
 
             int readCount = 0;
             var subscription = new LambdaSubscription(data =>
@@ -169,7 +185,26 @@ namespace NStore.Domain
                 return;
             }
 
-            var stream = GetStream(aggregate);
+            if (aggregate.IsNew)
+            {
+                await SaveFirstAsync(aggregate, changeSet, operationId, headers, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            if (!_tracking.TryGetValue(aggregate.Id, out var entry) || !ReferenceEquals(entry.Aggregate, aggregate))
+            {
+                throw new RepositoryMismatchException($"Aggregate {aggregate.Id} was not loaded by this repository");
+            }
+            if (!await AppendChangesAsync(aggregate, entry.Stream, changeSet, operationId, headers, cancellationToken).ConfigureAwait(false))
+            {
+                Clear();
+            }
+        }
+
+        // A duplicate append invalidates repository tracking.
+        private async Task<bool> AppendChangesAsync(IAggregate aggregate, IStream stream, Changeset changeSet,
+            string operationId, Action<IHeadersAccessor> headers, CancellationToken cancellationToken)
+        {
             if (!stream.IsWritable)
             {
                 throw new AggregateReadOnlyException();
@@ -182,7 +217,7 @@ namespace NStore.Domain
                 // checks for idempotency 
                 if (check.IsInvalid && await stream.ContainsOperationAsync(operationId).ConfigureAwait(false))
                 {
-                    return;
+                    return true;
                 }
 
                 check.ThrowIfInvalid();
@@ -194,7 +229,7 @@ namespace NStore.Domain
             //remember to check if the chunk was really persisted or skipped because of operationId idempotency.
             if (chunk != null)
             {
-                persister.Persisted(changeSet);
+                ((IEventSourcedAggregate)aggregate).Persisted(changeSet);
 
                 if (_snapshots != null && aggregate is ISnapshottable snapshottable)
                 {
@@ -203,48 +238,102 @@ namespace NStore.Domain
                         .ConfigureAwait(false);
                 }
             }
-            else
-            {
-                Clear();
-            }
+            return chunk != null;
         }
 
         protected virtual IStream OpenStream(string streamId)
         {
-            return _openedStreams.GetOrAdd(streamId, id => _streams.OpenOptimisticConcurrency(id));
+            var entry = _tracking.GetOrAdd(streamId, _ => new TrackingEntry());
+            var cached = Volatile.Read(ref entry.BaseStream);
+            if (cached != null) return cached;
+
+            var opened = _streams.OpenOptimisticConcurrency(streamId);
+            return Interlocked.CompareExchange(ref entry.BaseStream, opened, null) ?? opened;
         }
 
-
-        private IStream GetStream(IAggregate aggregate)
+        private bool IsCurrent(string id, TrackingEntry entry)
         {
-            if (!_trackingAggregates.ContainsKey(aggregate.Id))
+            return _tracking.TryGetValue(id, out var current) && ReferenceEquals(current, entry);
+        }
+
+        private async Task SaveFirstAsync(IAggregate aggregate, Changeset changeSet, string operationId,
+            Action<IHeadersAccessor> headers, CancellationToken cancellationToken)
+        {
+            var id = aggregate.Id;
+            while (true)
             {
-                if (aggregate.IsNew)
+                var entry = _tracking.GetOrAdd(id, _ => new TrackingEntry());
+                await entry.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    var newStream = OpenStream(aggregate.Id);
-                    if (!_trackingAggregates.TryAdd(aggregate.Id, aggregate))
+                    // Another first save may have committed the captured changeset while we waited.
+                    if (!aggregate.IsNew) break;
+                    ConcurrentDictionary<string, TrackingEntry> generation;
+                    lock (_firstSaves)
                     {
-                        throw new RepositoryMismatchException($"Aggregate {aggregate.Id} is already tracked by this repository");
-                    }
-                    if (newStream is OptimisticConcurrencyStream os)
-                    {
-                        os.MarkAsNew();
+                        if (!IsCurrent(id, entry)) continue;
+                        if (entry.Aggregate != null && !ReferenceEquals(entry.Aggregate, aggregate))
+                        {
+                            throw new RepositoryMismatchException($"Aggregate {id} is already tracked by this repository");
+                        }
+                        generation = _tracking;
+                        _firstSaves.Add(id, entry);
                     }
 
-                    return newStream;
+                    bool duplicate = false;
+                    try
+                    {
+                        if (entry.Aggregate == null)
+                        {
+                            entry.Stream = OpenStream(id);
+                            if (entry.Stream is OptimisticConcurrencyStream stream)
+                            {
+                                stream.MarkAsNew();
+                            }
+                            entry.Aggregate = aggregate;
+                        }
+
+                        duplicate = !await AppendChangesAsync(aggregate, entry.Stream, changeSet, operationId, headers, cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+                    finally
+                    {
+                        lock (_firstSaves)
+                        {
+                            _firstSaves.Remove(id);
+                            if (duplicate)
+                            {
+                                ResetTracking();
+                            }
+                            else if (generation != _tracking && aggregate.IsNew)
+                            {
+                                // A Clear during an unsuccessful first save still invalidates that entry.
+                                _tracking.TryRemove(id, out _);
+                            }
+                        }
+                    }
                 }
-
-                throw new RepositoryMismatchException($"Aggregate {aggregate.Id} was not loaded by this repository");
+                finally
+                {
+                    entry.Gate.Release();
+                }
             }
 
-            return _openedStreams[aggregate.Id];
+            // Re-evaluate the pending changes and the current tracking entry after the first commit.
+            await SaveAsync(aggregate, operationId, headers, cancellationToken).ConfigureAwait(false);
+        }
+
+        private void ResetTracking()
+        {
+            _tracking = new ConcurrentDictionary<string, TrackingEntry>(_firstSaves);
         }
 
         public void Clear()
         {
-            _trackingAggregates.Clear();
-            _openedStreams.Clear();
-            _loadLocks.Clear();
+            lock (_firstSaves)
+            {
+                ResetTracking();
+            }
         }
     }
 }

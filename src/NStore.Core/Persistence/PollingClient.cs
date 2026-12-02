@@ -111,8 +111,8 @@ namespace NStore.Core.Persistence
 
             public Task StoppedAsync(long indexOrPosition)
             {
-                _logger.LogDebug("Stopped({Position})", indexOrPosition);
-                return _subscription.StoppedAsync(indexOrPosition);
+                _logger.LogDebug("Stopped({Position})", Position);
+                return _subscription.StoppedAsync(Position);
             }
 
             public Task OnErrorAsync(long indexOrPosition, Exception ex)
