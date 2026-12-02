@@ -10,8 +10,9 @@ namespace NStore.Tpl
 {
     /// <summary>
     /// Decorator that batches write operations for improved performance.
-    /// Implements two-phase disposal: call <see cref="ShutdownAsync"/> for graceful async shutdown,
-    /// then <see cref="Dispose"/> for synchronous cleanup.
+    /// Prefer asynchronous disposal (<c>await using</c> / <see cref="DisposeAsync"/>), or call
+    /// <see cref="ShutdownAsync(CancellationToken)"/> before <see cref="Dispose()"/> when a bounded
+    /// shutdown wait is required.
     /// </summary>
     public class PersistenceBatchAppendDecorator : IPersistence, IDisposable, IAsyncDisposable
     {
@@ -256,10 +257,14 @@ namespace NStore.Tpl
 
         /// <summary>
         /// Gracefully shuts down the batching pipeline by completing the batch queue
-        /// and waiting for all pending operations to finish.
-        /// Call this method before <see cref="Dispose"/> to ensure all writes are flushed.
+        /// and waiting for all accepted writes to drain. Concurrent and subsequent calls
+        /// await the same shared shutdown operation.
+        /// Call this method before <see cref="Dispose()"/> when you need to bound the wait.
         /// </summary>
-        /// <param name="cancellationToken">Cancellation token to abort the shutdown wait.</param>
+        /// <param name="cancellationToken">
+        /// Cancellation token that ends only the caller's wait; the shared shutdown continues
+        /// draining accepted writes in the background.
+        /// </param>
         /// <returns>A task representing the async shutdown operation.</returns>
         public Task ShutdownAsync(CancellationToken cancellationToken = default)
         {
@@ -325,8 +330,13 @@ namespace NStore.Tpl
         }
 
         /// <summary>
-        /// Waits synchronously for all accepted writes. A stalled provider can delay disposal
-        /// indefinitely. Use ShutdownAsync with a cancellation token to bound the caller's wait.
+        /// Synchronously waits for all accepted writes to drain and propagates any shutdown errors.
+        /// Unlike earlier versions that gave up after a 5-second timeout, a stalled provider can
+        /// block disposal indefinitely, and on threads with a <see cref="SynchronizationContext"/>,
+        /// an underlying provider that does not use <c>ConfigureAwait(false)</c> may deadlock.
+        /// Prefer <see cref="DisposeAsync"/> (<c>await using</c>) or await
+        /// <see cref="ShutdownAsync(CancellationToken)"/> with a cancellation token before calling
+        /// <see cref="Dispose()"/>.
         /// </summary>
         public void Dispose()
         {
