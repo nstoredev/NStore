@@ -178,13 +178,10 @@ namespace NStore.Core.Tests.Persistence
             subscription.OnComplete = position => throw callbackError;
             subscription.OnStop = position => throw callbackError;
 
-            Assert.Same(callbackError, Assert.Throws<InvalidOperationException>(() =>
-            {
-                if (complete)
-                    subscription.CompletedAsync(43);
-                else
-                    subscription.StoppedAsync(43);
-            }));
+            Assert.Same(callbackError, await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                complete
+                    ? subscription.CompletedAsync(43)
+                    : subscription.StoppedAsync(43)));
 
             Assert.True(subscription.Failed);
             Assert.True(subscription.ReadCompleted);

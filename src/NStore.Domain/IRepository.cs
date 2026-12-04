@@ -5,8 +5,12 @@ using System.Threading.Tasks;
 namespace NStore.Domain
 {
     /// <summary>
-    /// Stateful (thread unsafe) repository
+    /// Stateful, scoped Unit-of-Work repository for loading and saving aggregates.
     /// </summary>
+    /// <remarks>
+    /// Implementations are <strong>not</strong> thread-safe and do not support concurrent or
+    /// overlapping asynchronous operations on the same instance.
+    /// </remarks>
     public interface IRepository
     {
         Task<T> GetByIdAsync<T>(string id) where T : IAggregate;
@@ -20,8 +24,8 @@ namespace NStore.Domain
         Task SaveAsync(IAggregate aggregate, string operationId, Action<IHeadersAccessor> headers, CancellationToken cancellationToken);
 
         /// <summary>
-        /// Clears tracked aggregates. Reload them before saving again.
-        /// An aggregate whose first save is in progress remains tracked if that save commits. <br />
+        /// Clear all internal identity maps, you need to reload aggregates
+        /// to be able to save again. <br />
         /// Useful if you got a concurrency exception and you need to reload
         /// the aggregate to retry.
         /// </summary>

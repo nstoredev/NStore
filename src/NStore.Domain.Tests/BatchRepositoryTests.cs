@@ -1798,6 +1798,120 @@ namespace NStore.Domain.Tests
         }
 
         [Fact]
+        public async Task GetManyByIdAsync_when_overlapping_operations_occur_should_throw_invalid_operation_exception()
+        {
+            var network = new PausedReadSimulator();
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions { NetworkSimulator = network });
+            await persistence.AppendAsync("Ticket_1", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+            var repository = new BatchRepository(new DefaultAggregateFactory(), persistence, null);
+
+            var firstRead = repository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" });
+            try
+            {
+                await network.ReadStarted.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    repository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" })).ConfigureAwait(false);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    repository.SaveManyAsync(Array.Empty<IAggregate>(), "op_during_read")).ConfigureAwait(false);
+            }
+            finally
+            {
+                network.Resume();
+            }
+
+            var loaded = await firstRead.ConfigureAwait(false);
+            Assert.Equal(1, loaded["Ticket_1"].Version);
+
+            var cached = await repository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" }).ConfigureAwait(false);
+            Assert.Same(loaded["Ticket_1"], cached["Ticket_1"]);
+        }
+
+        [Fact]
+        public async Task Clear_during_in_flight_GetManyByIdAsync_should_throw_invalid_operation_exception()
+        {
+            var network = new PausedReadSimulator();
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions { NetworkSimulator = network });
+            await persistence.AppendAsync("Ticket_1", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);
+            var repository = new BatchRepository(new DefaultAggregateFactory(), persistence, null);
+
+            var loading = repository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" });
+            try
+            {
+                await network.ReadStarted.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                Assert.Throws<InvalidOperationException>(() => repository.Clear());
+            }
+            finally
+            {
+                network.Resume();
+            }
+
+            var loaded = await loading.ConfigureAwait(false);
+            Assert.Equal(1, loaded["Ticket_1"].Version);
+
+            repository.Clear();
+            var reloaded = await repository.GetManyByIdAsync<Ticket>(new[] { "Ticket_1" }).ConfigureAwait(false);
+            Assert.NotSame(loaded["Ticket_1"], reloaded["Ticket_1"]);
+        }
+
+        [Fact]
+        public async Task SaveManyAsync_when_overlapping_operations_occur_should_throw_invalid_operation_exception()
+        {
+            var appendStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resumeAppend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var inner = new InMemoryPersistence(new InMemoryPersistenceOptions());
+            var recordingPersistence = new RecordingEnhancedPersistence(inner)
+            {
+                AppendBatchOverride = async (queue, ct) =>
+                {
+                    appendStarted.TrySetResult();
+                    await resumeAppend.Task.ConfigureAwait(false);
+                    await inner.AppendBatchAsync(queue, ct).ConfigureAwait(false);
+                }
+            };
+
+            var repository = new BatchRepository(new DefaultAggregateFactory(), recordingPersistence, null);
+            var ticket = Ticket.CreateNew("Ticket_SaveOverlap");
+            ticket.Sale();
+
+            var saveTask = repository.SaveManyAsync(new[] { (IAggregate)ticket }, "op_overlap");
+            try
+            {
+                await appendStarted.Task.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    repository.GetManyByIdAsync<Ticket>(new[] { "Ticket_SaveOverlap" })).ConfigureAwait(false);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    repository.SaveManyAsync(Array.Empty<IAggregate>(), "op_second")).ConfigureAwait(false);
+                Assert.Throws<InvalidOperationException>(() => repository.Clear());
+            }
+            finally
+            {
+                resumeAppend.TrySetResult();
+            }
+
+            var result = await saveTask.ConfigureAwait(false);
+            Assert.True(result.Success);
+
+            var loaded = await repository.GetManyByIdAsync<Ticket>(new[] { "Ticket_SaveOverlap" }).ConfigureAwait(false);
+            Assert.Same(ticket, loaded["Ticket_SaveOverlap"]);
+        }
+
+        private sealed class PausedReadSimulator : INetworkSimulator
+        {
+            private readonly TaskCompletionSource<long> _resume = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource _readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            public Task ReadStarted => _readStarted.Task;
+            public void Resume() => _resume.TrySetResult(0L);
+
+            public Task<long> WaitFast()
+            {
+                _readStarted.TrySetResult();
+                return _resume.Task;
+            }
+
+            public Task<long> Wait() => Task.FromResult(0L);
+        }
+
+        [Fact]
         public async Task SaveManyAsync_should_evict_from_tracking_cache_on_DuplicatedOperation_and_DuplicatedPosition()
         {
             await Persistence.AppendAsync("Ticket_Op", 1, new Changeset(1, new object[] { new TicketSold() })).ConfigureAwait(false);

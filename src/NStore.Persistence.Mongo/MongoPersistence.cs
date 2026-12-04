@@ -10,9 +10,7 @@ using System.Collections.Generic;
 #if NET8_0_OR_GREATER
 using System.Collections.Frozen;
 #endif
-using System.Diagnostics;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -45,30 +43,11 @@ namespace NStore.Persistence.Mongo
         private readonly IMongoPayloadSerializer _mongoPayloadSerializer;
         private readonly MongoPersistenceOptions _options;
         private readonly INStoreLogger _logger;
-        private readonly ConditionalWeakTable<ISubscription, GlobalReadFailure> _globalReadFailures = new();
 
-        private sealed class GlobalReadFailure
+        private sealed class GlobalReadRecoveryState
         {
-            private readonly Stopwatch _sinceLastLog = new();
-            private long _position;
-            private Type _type;
-            private string _message;
-
-            public bool ShouldLog(long position, Exception error, TimeSpan interval)
-            {
-                lock (_sinceLastLog)
-                {
-                    if (_position == position && _type == error.GetType() && _message == error.Message &&
-                        _sinceLastLog.Elapsed < interval)
-                        return false;
-
-                    _position = position;
-                    _type = error.GetType();
-                    _message = error.Message;
-                    _sinceLastLog.Restart();
-                    return true;
-                }
-            }
+            public long AttemptedPosition { get; set; }
+            public long AcknowledgedPosition { get; set; }
         }
 
         private long _sequence = 0;
@@ -676,7 +655,7 @@ namespace NStore.Persistence.Mongo
         /// <param name="broadcastPosition"></param>
         /// <param name="cancellationToken"></param>
         /// <returns></returns>
-        private async Task<bool> PushToSubscriber(
+        private async Task PushToSubscriber(
             long start,
             ISubscription subscription,
             FindOptions<TChunk> options,
@@ -711,7 +690,7 @@ namespace NStore.Persistence.Mongo
                             if (!shouldContinue)
                             {
                                 await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
-                                return true;
+                                return;
                             }
                             delivered++;
                         }
@@ -721,40 +700,30 @@ namespace NStore.Persistence.Mongo
                 catch (Exception ex) when (globalRead && fetchingBatch &&
                     (ex is FormatException || ex is BsonSerializationException))
                 {
-                    // The failed batch delivered nothing. Resume after the last successful
-                    // delivery (or at the original start) so earlier chunks are not replayed.
-                    // Read _id first so OnErrorAsync gets the offending position if decoding fails.
-                    // The subscriber only receives chunks that decode successfully.
-                    var remainingFilter = delivered == 0 ? filter : Builders<TChunk>.Filter.Gt(x => x.Position, acknowledgedPositionOrIndex);
-                    var recoveryOptions = new FindOptions<TChunk, BsonDocument>
+                    var recovery = new GlobalReadRecoveryState
                     {
-                        Sort = options.Sort,
-                        BatchSize = options.BatchSize,
-                        Limit = options.Limit > 0 ? options.Limit - (int)delivered : options.Limit
+                        AttemptedPosition = attemptedPositionOrIndex,
+                        AcknowledgedPosition = acknowledgedPositionOrIndex
                     };
-
-                    using var cursor = await _chunks.FindAsync(remainingFilter, recoveryOptions, cancellationToken).ConfigureAwait(false);
-                    while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
+                    try
                     {
-                        foreach (var document in cursor.Current)
+                        var completed = await RecoverGlobalReadBatchAsync(
+                            subscription, options, filter, delivered, recovery, cancellationToken).ConfigureAwait(false);
+                        acknowledgedPositionOrIndex = recovery.AcknowledgedPosition;
+                        if (!completed)
                         {
-                            attemptedPositionOrIndex = document["_id"].ToInt64();
-                            using var reader = new BsonDocumentReader(document);
-                            var chunk = _chunks.DocumentSerializer.Deserialize(BsonDeserializationContext.CreateRoot(reader));
-                            _mongoPayloadSerializer.ApplyDeserialization(chunk);
-                            var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
-                            acknowledgedPositionOrIndex = attemptedPositionOrIndex;
-                            if (!shouldContinue)
-                            {
-                                await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
-                                return true;
-                            }
+                            return;
                         }
+                    }
+                    catch
+                    {
+                        attemptedPositionOrIndex = recovery.AttemptedPosition;
+                        acknowledgedPositionOrIndex = recovery.AcknowledgedPosition;
+                        throw;
                     }
                 }
 
                 await subscription.CompletedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
-                return true;
             }
             catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
             {
@@ -762,19 +731,54 @@ namespace NStore.Persistence.Mongo
                     attemptedPositionOrIndex,
                     ex.Message);
                 await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
-                return false;
             }
             catch (Exception e)
             {
-                var interval = _options.RepeatedGlobalReadErrorLogInterval;
-                if (!globalRead || interval <= TimeSpan.Zero ||
-                    _globalReadFailures.GetOrCreateValue(subscription).ShouldLog(attemptedPositionOrIndex, e, interval))
-                {
-                    _logger.LogError("Error during PushToSubscriber at {PositionOrIndex}: {Error}", attemptedPositionOrIndex, e);
-                }
+                _logger.LogError("Error during PushToSubscriber at {PositionOrIndex}: {Error}", attemptedPositionOrIndex, e);
                 await subscription.OnErrorAsync(attemptedPositionOrIndex, e).ConfigureAwait(false);
-                return false;
             }
+        }
+
+        private async Task<bool> RecoverGlobalReadBatchAsync(
+            ISubscription subscription,
+            FindOptions<TChunk> options,
+            FilterDefinition<TChunk> filter,
+            long delivered,
+            GlobalReadRecoveryState state,
+            CancellationToken cancellationToken)
+        {
+            // The failed batch delivered nothing. Resume after the last successful
+            // delivery (or at the original start) so earlier chunks are not replayed.
+            // Read _id first so OnErrorAsync gets the offending position if decoding fails.
+            // The subscriber only receives chunks that decode successfully.
+            var remainingFilter = delivered == 0 ? filter : Builders<TChunk>.Filter.Gt(x => x.Position, state.AcknowledgedPosition);
+            var recoveryOptions = new FindOptions<TChunk, BsonDocument>
+            {
+                Sort = options.Sort,
+                BatchSize = options.BatchSize,
+                Limit = options.Limit > 0 ? options.Limit - (int)delivered : options.Limit
+            };
+
+            using var cursor = await _chunks.FindAsync(remainingFilter, recoveryOptions, cancellationToken).ConfigureAwait(false);
+            while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
+            {
+                foreach (var document in cursor.Current)
+                {
+                    state.AttemptedPosition = document["_id"].ToInt64();
+                    using var reader = new BsonDocumentReader(document);
+                    var chunk = _chunks.DocumentSerializer.Deserialize(BsonDeserializationContext.CreateRoot(reader));
+                    _mongoPayloadSerializer.ApplyDeserialization(chunk);
+                    var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                    state.AcknowledgedPosition = state.AttemptedPosition;
+                    if (!shouldContinue)
+                    {
+                        await subscription.StoppedAsync(state.AcknowledgedPosition).ConfigureAwait(false);
+                        return false;
+                    }
+                }
+            }
+
+            return true;
         }
 
         public async Task ReadBackwardAsync(
@@ -883,10 +887,8 @@ namespace NStore.Persistence.Mongo
             }
             ConfigureFindOptions(options);
 
-            bool succeeded = await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken, globalRead: true)
+            await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken, globalRead: true)
                 .ConfigureAwait(false);
-            if (succeeded && _globalReadFailures.TryGetValue(subscription, out _))
-                _globalReadFailures.Remove(subscription);
         }
 
         public async Task<long> ReadLastPositionAsync(CancellationToken cancellationToken)

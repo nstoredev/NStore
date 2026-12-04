@@ -31,20 +31,12 @@ namespace NStore.Core.Persistence
             _fn = fn;
         }
 
-        public Task<bool> OnNextAsync(IChunk chunk)
+        public async Task<bool> OnNextAsync(IChunk chunk)
         {
             _stoppedVoluntarily = false;
-            var processing = this._fn(chunk);
-            if (!Failed)
-                return processing;
-
-            if (processing.Status == TaskStatus.RanToCompletion)
-            {
-                _stoppedVoluntarily = !processing.Result;
-                return processing;
-            }
-
-            return TrackVoluntaryStopAsync(processing);
+            var keepReading = await _fn(chunk).ConfigureAwait(false);
+            _stoppedVoluntarily = Failed && !keepReading;
+            return keepReading;
         }
 
         public Task OnStartAsync(long indexOrPosition)
@@ -55,50 +47,24 @@ namespace NStore.Core.Persistence
                 : Task.CompletedTask;
         }
 
-        public Task CompletedAsync(long indexOrPosition)
+        public async Task CompletedAsync(long indexOrPosition)
         {
             ReadCompleted = true;
             _stoppedVoluntarily = false;
-            var completed = OnComplete != null
-                ? OnComplete(indexOrPosition)
-                : Task.CompletedTask;
-            return FinishRead(completed, true);
+            if (OnComplete != null)
+                await OnComplete(indexOrPosition).ConfigureAwait(false);
+            Failed = false;
         }
 
-        public Task StoppedAsync(long indexOrPosition)
+        public async Task StoppedAsync(long indexOrPosition)
         {
             ReadCompleted = true;
             var clearFailure = _stoppedVoluntarily;
             _stoppedVoluntarily = false;
-            var stopped = OnStop != null
-                ? OnStop(indexOrPosition)
-                : Task.CompletedTask;
-            return FinishRead(stopped, clearFailure);
-        }
-
-        private async Task<bool> TrackVoluntaryStopAsync(Task<bool> processing)
-        {
-            var keepReading = await processing.ConfigureAwait(false);
-            _stoppedVoluntarily = !keepReading;
-            return keepReading;
-        }
-
-        private Task FinishRead(Task callback, bool clearFailure)
-        {
-            if (!clearFailure || !Failed)
-                return callback;
-
-            if (callback.Status != TaskStatus.RanToCompletion)
-                return ClearFailureAfterAsync(callback);
-
-            Failed = false;
-            return callback;
-        }
-
-        private async Task ClearFailureAfterAsync(Task callback)
-        {
-            await callback.ConfigureAwait(false);
-            Failed = false;
+            if (OnStop != null)
+                await OnStop(indexOrPosition).ConfigureAwait(false);
+            if (clearFailure)
+                Failed = false;
         }
 
         public Task OnErrorAsync(long indexOrPosition, Exception ex)

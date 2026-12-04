@@ -9,7 +9,7 @@ public sealed class ParallelBatchAppendOptions
     public int MaxWriters { get; set; } = 4;
 
     /// <summary>Reads the batch size and writer limit once and validates the values for one append operation.</summary>
-    public static (int BatchSize, int MaxWriters) GetValidatedValues(ParallelBatchAppendOptions options)
+    internal static (int BatchSize, int MaxWriters) GetValidatedValues(ParallelBatchAppendOptions options)
     {
         if (options == null) throw new ArgumentNullException(nameof(options));
 
