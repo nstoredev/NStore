@@ -1,4 +1,6 @@
 ﻿using MongoDB.Bson;
+using MongoDB.Bson.IO;
+using MongoDB.Bson.Serialization;
 using MongoDB.Driver;
 using NStore.Core.Logging;
 using NStore.Core.Persistence;
@@ -41,6 +43,12 @@ namespace NStore.Persistence.Mongo
         private readonly IMongoPayloadSerializer _mongoPayloadSerializer;
         private readonly MongoPersistenceOptions _options;
         private readonly INStoreLogger _logger;
+
+        private sealed class GlobalReadRecoveryState
+        {
+            public long AttemptedPosition { get; set; }
+            public long AcknowledgedPosition { get; set; }
+        }
 
         private long _sequence = 0;
 
@@ -240,8 +248,19 @@ namespace NStore.Persistence.Mongo
             long toUpperIndexInclusive,
             CancellationToken cancellationToken)
         {
-            
-            var (filter, options) = CreateFilterAndOptionsForReadForwardMultiplePartition(partitionIdsList, fromLowerIndexInclusive, toUpperIndexInclusive);
+            if (partitionIdsList is null)
+            {
+                throw new ArgumentNullException(nameof(partitionIdsList));
+            }
+
+            var partitionIds = partitionIdsList.ToList();
+            if (partitionIds.Count == 0)
+            {
+                await CompleteEmptySubscription(fromLowerIndexInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            var (filter, options) = CreateFilterAndOptionsForReadForwardMultiplePartition(partitionIds, fromLowerIndexInclusive, toUpperIndexInclusive);
             ConfigureFindOptions(options);
 
             await PushToSubscriber(
@@ -304,6 +323,7 @@ namespace NStore.Persistence.Mongo
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -393,6 +413,7 @@ namespace NStore.Persistence.Mongo
             var requests = partitionRequests.ToList();
             if (!requests.Any())
             {
+                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -640,44 +661,124 @@ namespace NStore.Persistence.Mongo
             FindOptions<TChunk> options,
             FilterDefinition<TChunk> filter,
             bool broadcastPosition,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool globalRead = false)
         {
-            long positionOrIndex = 0;
+            long attemptedPositionOrIndex = 0;
+            long acknowledgedPositionOrIndex = 0;
+            long delivered = 0;
             await subscription.OnStartAsync(start).ConfigureAwait(false);
 
             try
             {
-                using (var cursor = await _chunks.FindAsync(filter, options, cancellationToken).ConfigureAwait(false))
+                // The driver decodes a whole batch during FindAsync or MoveNextAsync. If one
+                // payload cannot be decoded, even valid chunks in that batch are not exposed.
+                // Keep healthy reads typed; retry only a driver decode, never a consumer error.
+                bool fetchingBatch = true;
+                try
                 {
+                    using var cursor = await _chunks.FindAsync(filter, options, cancellationToken).ConfigureAwait(false);
                     while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        foreach (var b in cursor.Current)
+                        fetchingBatch = false;
+                        foreach (var chunk in cursor.Current)
                         {
-                            positionOrIndex = broadcastPosition ? b.Position : b.Index;
-                            _mongoPayloadSerializer.ApplyDeserialization(b);
-                            if (!await subscription.OnNextAsync(b).ConfigureAwait(false))
+                            attemptedPositionOrIndex = broadcastPosition ? chunk.Position : chunk.Index;
+                            _mongoPayloadSerializer.ApplyDeserialization(chunk);
+                            var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                            acknowledgedPositionOrIndex = attemptedPositionOrIndex;
+                            if (!shouldContinue)
                             {
-                                await subscription.StoppedAsync(positionOrIndex).ConfigureAwait(false);
+                                await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
                                 return;
                             }
+                            delivered++;
                         }
+                        fetchingBatch = true;
+                    }
+                }
+                catch (Exception ex) when (globalRead && fetchingBatch &&
+                    (ex is FormatException || ex is BsonSerializationException))
+                {
+                    var recovery = new GlobalReadRecoveryState
+                    {
+                        AttemptedPosition = attemptedPositionOrIndex,
+                        AcknowledgedPosition = acknowledgedPositionOrIndex
+                    };
+                    try
+                    {
+                        var completed = await RecoverGlobalReadBatchAsync(
+                            subscription, options, filter, delivered, recovery, cancellationToken).ConfigureAwait(false);
+                        acknowledgedPositionOrIndex = recovery.AcknowledgedPosition;
+                        if (!completed)
+                        {
+                            return;
+                        }
+                    }
+                    catch
+                    {
+                        attemptedPositionOrIndex = recovery.AttemptedPosition;
+                        acknowledgedPositionOrIndex = recovery.AcknowledgedPosition;
+                        throw;
                     }
                 }
 
-                await subscription.CompletedAsync(positionOrIndex).ConfigureAwait(false);
+                await subscription.CompletedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
             }
             catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
             {
                 _logger.LogDebug("PushToSubscriber cancelled at {PositionOrIndex}: {Message}",
-                    positionOrIndex,
+                    attemptedPositionOrIndex,
                     ex.Message);
-                await subscription.StoppedAsync(positionOrIndex).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedPositionOrIndex).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                _logger.LogError($"Error During PushToSubscriber: {e.Message}.\n{e.StackTrace}");
-                await subscription.OnErrorAsync(positionOrIndex, e).ConfigureAwait(false);
+                _logger.LogError("Error during PushToSubscriber at {PositionOrIndex}: {Error}", attemptedPositionOrIndex, e);
+                await subscription.OnErrorAsync(attemptedPositionOrIndex, e).ConfigureAwait(false);
             }
+        }
+
+        private async Task<bool> RecoverGlobalReadBatchAsync(
+            ISubscription subscription,
+            FindOptions<TChunk> options,
+            FilterDefinition<TChunk> filter,
+            long delivered,
+            GlobalReadRecoveryState state,
+            CancellationToken cancellationToken)
+        {
+            // The failed batch delivered nothing. Resume after the last successful
+            // delivery (or at the original start) so earlier chunks are not replayed.
+            // Read _id first so OnErrorAsync gets the offending position if decoding fails.
+            // The subscriber only receives chunks that decode successfully.
+            var remainingFilter = delivered == 0 ? filter : Builders<TChunk>.Filter.Gt(x => x.Position, state.AcknowledgedPosition);
+            var recoveryOptions = new FindOptions<TChunk, BsonDocument>
+            {
+                Sort = options.Sort,
+                BatchSize = options.BatchSize,
+                Limit = options.Limit > 0 ? options.Limit - (int)delivered : options.Limit
+            };
+
+            using var cursor = await _chunks.FindAsync(remainingFilter, recoveryOptions, cancellationToken).ConfigureAwait(false);
+            while (await cursor.MoveNextAsync(cancellationToken).ConfigureAwait(false))
+            {
+                foreach (var document in cursor.Current)
+                {
+                    state.AttemptedPosition = document["_id"].ToInt64();
+                    using var reader = new BsonDocumentReader(document);
+                    var chunk = _chunks.DocumentSerializer.Deserialize(BsonDeserializationContext.CreateRoot(reader));
+                    _mongoPayloadSerializer.ApplyDeserialization(chunk);
+                    var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                    state.AcknowledgedPosition = state.AttemptedPosition;
+                    if (!shouldContinue)
+                    {
+                        await subscription.StoppedAsync(state.AcknowledgedPosition).ConfigureAwait(false);
+                        return false;
+                    }
+                }
+            }
+
+            return true;
         }
 
         public async Task ReadBackwardAsync(
@@ -767,6 +868,12 @@ namespace NStore.Persistence.Mongo
         public async Task ReadAllAsync(long fromPositionInclusive, ISubscription subscription, int limit,
             CancellationToken cancellationToken)
         {
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var filter = Builders<TChunk>.Filter.Gte(x => x.Position, fromPositionInclusive);
 
             var options = new FindOptions<TChunk>()
@@ -780,7 +887,7 @@ namespace NStore.Persistence.Mongo
             }
             ConfigureFindOptions(options);
 
-            await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken)
+            await PushToSubscriber(fromPositionInclusive, subscription, options, filter, true, cancellationToken, globalRead: true)
                 .ConfigureAwait(false);
         }
 
@@ -921,6 +1028,11 @@ namespace NStore.Persistence.Mongo
         public async Task<IChunk> ReadByOperationIdAsync(string partitionId, string operationId,
             CancellationToken cancellationToken)
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             var filter = Builders<TChunk>.Filter.And(
                 Builders<TChunk>.Filter.Eq(x => x.PartitionId, partitionId),
                 Builders<TChunk>.Filter.Eq(x => x.OperationId, operationId)
@@ -1183,7 +1295,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                 .SortByDescending(x => x.Position)
                 .Project(Builders<TChunk>.Projection.Include("_id"))
                 .Limit(1)
-                .ToCursorAsync()
+                .ToCursorAsync(cancellationToken)
                 .ConfigureAwait(false);
 
             var record = await lastRecord.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
@@ -1332,8 +1444,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
             {
                 try
                 {
-                    await _chunks
-                        .InsertManyAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
+                    await InsertBatchAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
                         .ConfigureAwait(false);
 
                     // All succeeded, mark all jobs as committed
@@ -1348,13 +1459,13 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                 catch (MongoBulkWriteException<TChunk> e)
                 {
                     retry++;
-                    var hasRecoverableError = false;
                     var jobsToRetry = new List<WriteJob>();
-                    var jobsToRemove = new HashSet<WriteJob>();
+                    var failedJobs = new HashSet<WriteJob>();
 
                     foreach (var err in e.WriteErrors)
                     {
                         var failedJob = writeJobs[err.Index];
+                        failedJobs.Add(failedJob);
                         if (err.Category == ServerErrorCategory.DuplicateKey)
                         {
 #if NET8_0_OR_GREATER
@@ -1366,7 +1477,6 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                             {
                                 // Non-recoverable: duplicated index
                                 failedJob.Failed(WriteJob.WriteResult.DuplicatedIndex);
-                                jobsToRemove.Add(failedJob);
                                 continue;
                             }
 
@@ -1378,7 +1488,6 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                             {
                                 // Non-recoverable: duplicated operation
                                 failedJob.Failed(WriteJob.WriteResult.DuplicatedOperation);
-                                jobsToRemove.Add(failedJob);
                                 continue;
                             }
 
@@ -1389,45 +1498,59 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
 #endif
                             {
                                 // Recoverable: duplicated position - can retry with new position
-                                failedJob.Failed(WriteJob.WriteResult.DuplicatedPosition);
                                 jobsToRetry.Add(failedJob);
-                                hasRecoverableError = true;
                                 continue;
                             }
                         }
 
                         // Any other error type marks the job as failed (non-recoverable)
                         failedJob.Failed(WriteJob.WriteResult.Failed);
-                        jobsToRemove.Add(failedJob);
+                    }
+
+                    if (e.WriteConcernError != null || e.UnprocessedRequests.Count != 0)
+                    {
+                        if (e.WriteConcernError == null && e.Result?.IsAcknowledged == true)
+                        {
+                            var processedPositions = new HashSet<long>(e.Result.ProcessedRequests
+                                .OfType<InsertOneModel<TChunk>>()
+                                .Select(request => request.Document.Position));
+                            foreach (var job in writeJobs)
+                            {
+                                if (!failedJobs.Contains(job) && processedPositions.Contains(job.Position))
+                                {
+                                    job.Succeeded();
+                                }
+                            }
+                        }
+
+                        // Surface known position conflicts before propagating the unresolved batch outcome.
+                        foreach (var job in jobsToRetry)
+                        {
+                            job.Failed(WriteJob.WriteResult.DuplicatedPosition);
+                        }
+                        throw;
                     }
 
                     // Mark successfully written chunks
                     for (var i = 0; i < writeJobs.Count; i++)
                     {
                         var job = writeJobs[i];
-                        // If the job is not in failed or retry lists, it succeeded
-                        if (!jobsToRemove.Contains(job) && !jobsToRetry.Contains(job))
+                        if (!failedJobs.Contains(job))
                         {
                             job.Succeeded();
-                            jobsToRemove.Add(job);
                         }
                     }
 
-                    // Remove all succeeded and non-recoverable failed jobs from the list
-                    foreach (var job in jobsToRemove)
+                    writeJobs = jobsToRetry;
+                    if (writeJobs.Count > 0 && retry < _options.BatchAppendMaxRetries)
                     {
-                        writeJobs.Remove(job);
-                    }
-
-                    if (hasRecoverableError && jobsToRetry.Count > 0)
-                    {
-                        await PrepareNewLoopData(writeJobs, jobsToRetry, cancellationToken).ConfigureAwait(false);
+                        await PrepareNewLoopData(writeJobs, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
 
             // Check if we exited due to retry limit
-            if (retry >= _options.BatchAppendMaxRetries)
+            if (writeJobs.Count > 0)
             {
                 // Mark remaining jobs as failed with DuplicatedPosition before throwing
                 foreach (var job in writeJobs)
@@ -1444,7 +1567,12 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
             }
         }
 
-        private async Task PrepareNewLoopData(List<WriteJob> writeJobs, List<WriteJob> jobsToRetry, CancellationToken cancellationToken)
+        internal virtual Task InsertBatchAsync(TChunk[] chunks, InsertManyOptions options, CancellationToken cancellationToken)
+        {
+            return _chunks.InsertManyAsync(chunks, options, cancellationToken);
+        }
+
+        private async Task PrepareNewLoopData(List<WriteJob> jobsToRetry, CancellationToken cancellationToken)
         {
             // Reload sequence and prepare retry for failed chunks only
             _logger.LogWarning($@"Error writing batch - Some positions were already taken.
@@ -1457,29 +1585,13 @@ If you see too many of this kind of errors, consider disabling UseLocalSequence 
             var newLastId = await GetNextId(jobsToRetry.Count, cancellationToken).ConfigureAwait(false);
             var newFirstId = newLastId - jobsToRetry.Count + 1;
 
-            // Create new chunks with new positions for retry jobs
             for (var i = 0; i < jobsToRetry.Count; i++)
             {
                 var job = jobsToRetry[i];
-
-                var newChunk = new TChunk();
-                newChunk.Init(
-                    newFirstId + i,
-                    job.PartitionId,
-                    job.Index,
-                    _mongoPayloadSerializer.Serialize(job.Payload),
-                    job.OperationId
-                );
-
-                // Set new chunk and reset result to None for retry
-                job.SetChunk(newChunk);
-                job.Failed(WriteJob.WriteResult.None);
+                var chunk = (TChunk)job.Chunk;
+                chunk.RewritePosition(newFirstId + i);
+                job.SetChunk(chunk);
             }
-
-            // Remove retry jobs from main list (they were marked as failed)
-            // and rebuild the writeJobs list with only retry jobs
-            writeJobs.Clear();
-            writeJobs.AddRange(jobsToRetry);
         }
 
         private List<WriteJob> CreateWriteJobs(WriteJob[] queue, int insertCount, long firstId)
@@ -1598,6 +1710,11 @@ If you see too many of this kind of errors, consider disabling UseLocalSequence 
             string operationId
         )
         {
+            if (operationId == null)
+            {
+                return null;
+            }
+
             var filter = Builders<TChunk>.Filter.And(
                 Builders<TChunk>.Filter.Eq(x => x.PartitionId, partitionId),
                 Builders<TChunk>.Filter.Eq(x => x.OperationId, operationId)
