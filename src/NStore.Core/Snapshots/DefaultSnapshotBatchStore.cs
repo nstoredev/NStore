@@ -77,7 +77,8 @@ namespace NStore.Core.Snapshots
         /// </para>
         /// <para>
         /// <strong>Error Handling:</strong> If an individual read fails, it is treated as if
-        /// no snapshot exists for that partition (best-effort semantics). Only cancellation
+        /// no snapshot exists for that partition (best-effort semantics). Store-local
+        /// cancellation exceptions are handled the same way. Only caller cancellation
         /// exceptions are propagated. Partial results are returned for successful retrievals.
         /// </para>
         /// </remarks>
@@ -109,7 +110,7 @@ namespace NStore.Core.Snapshots
                         results[partitionId] = snapshot;
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
