@@ -2,7 +2,6 @@ using NStore.Core.Persistence;
 using NStore.Core.Snapshots;
 using NStore.Core.Logging;
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
@@ -16,6 +15,10 @@ namespace NStore.Domain
     /// Uses ISnapshotBatchStore, IMultiPartitionPersistenceReader, and IEnhancedPersistence
     /// to perform batch reads and writes with optimistic concurrency control.
     /// </summary>
+    /// <remarks>
+    /// <see cref="BatchRepository"/> is a stateful, scoped Unit of Work and is <strong>not</strong> thread-safe.
+    /// Do not share an instance across threads or invoke overlapping operations on the same instance.
+    /// </remarks>
     public class BatchRepository : IBatchRepository
     {
         private readonly IAggregateFactory _factory;
@@ -23,7 +26,8 @@ namespace NStore.Domain
         private readonly ISnapshotBatchStore _snapshotBatchStore;
         private readonly INStoreLogger _logger;
 
-        private readonly ConcurrentDictionary<string, IAggregate> _trackingAggregates = new ConcurrentDictionary<string, IAggregate>();
+        private readonly Dictionary<string, IAggregate> _trackingAggregates = new Dictionary<string, IAggregate>();
+        private readonly RepositoryOperation _operation = new RepositoryOperation();
 
         public bool PersistEmptyChangeset { get; set; } = false;
 
@@ -43,92 +47,100 @@ namespace NStore.Domain
             IReadOnlyCollection<string> ids,
             CancellationToken cancellationToken = default) where T : IAggregate, IEventSourcedAggregate
         {
-            if (ids.Count == 0)
+            using (_operation.Enter())
             {
-#if NET8_0_OR_GREATER
-                return System.Collections.ObjectModel.ReadOnlyDictionary<string, T>.Empty;
-#else
-                return new ReadOnlyDictionary<string, T>(new Dictionary<string, T>());
-#endif
-            }
-
-            var aggregates = new Dictionary<string, T>();
-
-            // Step 1: Check tracking cache first
-            List<string> idsToLoad = GetListOfIdToLoad(ids, aggregates);
-
-            // all id were already loaded. we can exit.
-            if (idsToLoad.Count == 0)
-            {
-                return aggregates;
-            }
-
-            // Step 2: Create aggregates to be loaded with event sourcing.
-            CreateAggregates(aggregates, idsToLoad);
-
-            // Step 3: Load snapshots if available
-            await LoadSnapshots(aggregates, idsToLoad, cancellationToken).ConfigureAwait(false);
-
-            // Step 3b: Initialize aggregates that weren't restored from snapshots
-            foreach (var notInitializedAggregateEntry in aggregates.Where(a => !a.Value.IsInitialized))
-            {
-                notInitializedAggregateEntry.Value.Init(notInitializedAggregateEntry.Key);
-            }
-
-            // Step 4: Build partition read requests based on aggregate versions
-            var partitionRequests = new List<PartitionReadRequest>();
-            var snapshotVersions = new Dictionary<string, long>();
-            LoadPartitionRequest(aggregates, partitionRequests, snapshotVersions);
-
-            // Step 5: Read events from multiple partitions, it is imperative that we do not store
-            //         chunks in memory or we will use too much memory for large batches.
-            var countOfEventsRead = new Dictionary<string, int>();
-            var subscription = new LambdaSubscription(chunk =>
-            {
-                //we immediately restore the aggregate
-                var partitionId = chunk.PartitionId;
-                if (aggregates.TryGetValue(partitionId, out var aggregate))
+                if (ids.Count == 0)
                 {
-                    aggregate.ApplyChanges((Changeset)chunk.Payload);
-                    if (!countOfEventsRead.ContainsKey(partitionId))
-                    {
-                        countOfEventsRead[partitionId] = 0;
-                    }
-                    countOfEventsRead[partitionId] += 1;
+#if NET8_0_OR_GREATER
+                    return System.Collections.ObjectModel.ReadOnlyDictionary<string, T>.Empty;
+#else
+                    return new ReadOnlyDictionary<string, T>(new Dictionary<string, T>());
+#endif
                 }
 
-                // the else should never happen, but just in case, we ignore chunks for unknown partitions
-                return Task.FromResult(true);
-            });
+                var aggregates = new Dictionary<string, T>();
 
-            await _persistence.ReadForwardMultiplePartitionsWithRangesAsync(
-                partitionRequests,
-                subscription,
-                cancellationToken
-            ).ConfigureAwait(false);
+                // Step 1: Check tracking cache first
+                List<string> idsToLoad = GetListOfIdToLoad(ids, aggregates);
 
-            // Check for subscription errors
-            if (subscription.Failed)
-            {
-                var aggregateIds = string.Join(", ", aggregates.Keys);
-                throw new RepositoryReadException(
-                    $"Error reading aggregates in batch. Aggregate IDs: [{aggregateIds}]",
-                    subscription.LastError);
+                // all id were already loaded. we can exit.
+                if (idsToLoad.Count == 0)
+                {
+                    return aggregates;
+                }
+
+                // Step 2: Create aggregates to be loaded with event sourcing.
+                var aggregatesToLoad = new Dictionary<string, T>();
+                CreateAggregates(aggregatesToLoad, idsToLoad);
+
+                // Step 3: Load snapshots if available
+                await LoadSnapshots(aggregatesToLoad, idsToLoad, cancellationToken).ConfigureAwait(false);
+
+                // Step 3b: Initialize aggregates that weren't restored from snapshots
+                foreach (var notInitializedAggregateEntry in aggregatesToLoad.Where(a => !a.Value.IsInitialized))
+                {
+                    notInitializedAggregateEntry.Value.Init(notInitializedAggregateEntry.Key);
+                }
+
+                // Step 4: Build partition read requests based on aggregate versions
+                var partitionRequests = new List<PartitionReadRequest>();
+                var snapshotVersions = new Dictionary<string, long>();
+                LoadPartitionRequest(aggregatesToLoad, partitionRequests, snapshotVersions);
+
+                // Step 5: Read events from multiple partitions, it is imperative that we do not store
+                //         chunks in memory or we will use too much memory for large batches.
+                var partitionsRead = new HashSet<string>();
+                var subscription = new LambdaSubscription(chunk =>
+                {
+                    //we immediately restore the aggregate
+                    var partitionId = chunk.PartitionId;
+                    if (aggregatesToLoad.TryGetValue(partitionId, out var aggregate))
+                    {
+                        aggregate.ApplyChanges((Changeset)chunk.Payload);
+                        partitionsRead.Add(partitionId);
+                    }
+
+                    // the else should never happen, but just in case, we ignore chunks for unknown partitions
+                    return Task.FromResult(true);
+                });
+
+                await _persistence.ReadForwardMultiplePartitionsWithRangesAsync(
+                    partitionRequests,
+                    subscription,
+                    cancellationToken
+                ).ConfigureAwait(false);
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Check for subscription errors
+                if (subscription.Failed)
+                {
+                    var aggregateIds = string.Join(", ", aggregatesToLoad.Keys);
+                    throw new RepositoryReadException(
+                        $"Error reading aggregates in batch. Aggregate IDs: [{aggregateIds}]",
+                        subscription.LastError);
+                }
+
+                // Mark aggregates as loaded and check for stale snapshots
+                foreach (var kvp in aggregatesToLoad)
+                {
+                    kvp.Value.Loaded();
+
+                    var snapshotVersion = snapshotVersions[kvp.Key];
+
+                    if (snapshotVersion > 0 && !partitionsRead.Contains(kvp.Key))
+                        throw new StaleSnapshotException(kvp.Value.Id, snapshotVersion);
+                }
+
+                // Track only after hydration succeeds so failed/cancelled/stale loads don't poison the cache
+                foreach (var kvp in aggregatesToLoad)
+                {
+                    _trackingAggregates[kvp.Key] = kvp.Value;
+                    aggregates[kvp.Key] = kvp.Value;
+                }
+
+                return aggregates;
             }
-
-            // Mark aggregates as loaded and check for stale snapshots
-            foreach (var kvp in aggregates)
-            {
-                kvp.Value.Loaded();
-
-                var snapshotVersion = snapshotVersions[kvp.Key];
-                countOfEventsRead.TryGetValue(kvp.Key, out var eventsRead);
-
-                if (snapshotVersion > 0 && eventsRead == 0)
-                    throw new StaleSnapshotException(kvp.Value.Id, snapshotVersion);
-            }
-
-            return aggregates;
         }
 
         private static void LoadPartitionRequest<T>(Dictionary<string, T> aggregates, List<PartitionReadRequest> partitionRequests, Dictionary<string, long> snapshotVersions) where T : IAggregate
@@ -170,7 +182,6 @@ namespace NStore.Domain
                             // Recreate aggregate fresh - it will be initialized later and load all events.
                             var freshAggregate = _factory.Create<T>();
                             aggregates[snapshotKey.Key] = freshAggregate;
-                            _trackingAggregates[snapshotKey.Key] = freshAggregate;
                         }
                     }
                 }
@@ -183,15 +194,20 @@ namespace NStore.Domain
             {
                 var aggregate = _factory.Create<T>();
                 aggregates[id] = aggregate;
-                _trackingAggregates[id] = aggregate;
             }
         }
 
         private List<string> GetListOfIdToLoad<T>(IEnumerable<string> ids, Dictionary<string, T> aggregates) where T : IAggregate
         {
+            var seenIds = new HashSet<string>();
             var idsToLoad = new List<string>();
             foreach (var id in ids)
             {
+                if (!seenIds.Add(id))
+                {
+                    continue;
+                }
+
                 if (_trackingAggregates.TryGetValue(id, out var cachedAggregate))
                 {
                     aggregates[id] = (T)cachedAggregate;
@@ -221,79 +237,113 @@ namespace NStore.Domain
             ParallelBatchAppendOptions parallelBatchAppendOptions = null,
             CancellationToken cancellationToken = default)
         {
-            if (!aggregates.Any())
+            using (_operation.Enter())
             {
-                return BatchSaveResult.Empty;
-            }
-
-            // Step 1: Validate all aggregates and prepare write jobs
-            var writeJobs = new List<WriteJob>();
-            var aggregateByPartitionId = new Dictionary<string, IAggregate>();
-            var listOfAggregateSaveResult = new List<AggregateSaveResult>();
-            PrepareAggregates(aggregates, operationId, headers, writeJobs, aggregateByPartitionId, listOfAggregateSaveResult);
-
-            if (writeJobs.Count > 0)
-            {
-                var writeJobsArray = writeJobs.ToArray();
-
-                // Step 2: Execute batch append
-                await AppendWriteJobsAsync(writeJobsArray, parallelBatchAppendOptions, cancellationToken).ConfigureAwait(false);
-                var snapshotsToSave = new Dictionary<string, SnapshotInfo>();
-
-                foreach (var job in writeJobsArray)
+                if (!aggregates.Any())
                 {
-                    var aggregate = aggregateByPartitionId[job.PartitionId];
-                    listOfAggregateSaveResult.Add(MapJobResult(job, aggregate.Id));
-
-                    if (job.Result == WriteJob.WriteResult.Committed)
-                    {
-                        var persister = GetEventSourcedAggregateOrThrow(aggregate);
-                        persister.Persisted(persister.GetChangeSet());
-                        if (_snapshotBatchStore != null && aggregate is ISnapshottable snapshottable)
-                        {
-                            snapshotsToSave[aggregate.Id] = snapshottable.GetSnapshot();
-                        }
-                    }
-                    else if (job.Result == WriteJob.WriteResult.DuplicatedIndex || 
-                             job.Result == WriteJob.WriteResult.Failed || 
-                             job.Result == WriteJob.WriteResult.None)
-                    {
-                        // On concurrency (DuplicatedIndex) or other write failures we remove the aggregate
-                        // from the tracking cache so subsequent operations will reload the aggregate from
-                        // persistence instead of reusing a stale in-memory instance (see tests).
-                        _trackingAggregates.TryRemove(aggregate.Id, out _);
-                    }
+                    return BatchSaveResult.Empty;
                 }
 
-                // Step 4: Save snapshots in batch (best-effort)
-                if (_snapshotBatchStore != null && snapshotsToSave.Count > 0)
+                // Step 1: Validate all aggregates and prepare write jobs
+                var writeJobs = new List<WriteJob>();
+                var aggregateByPartitionId = new Dictionary<string, IAggregate>();
+                var listOfAggregateSaveResult = new List<AggregateSaveResult>();
+                PrepareAggregates(aggregates, operationId, headers, writeJobs, aggregateByPartitionId, listOfAggregateSaveResult);
+
+                if (writeJobs.Count > 0)
                 {
+                    var writeJobsArray = writeJobs.ToArray();
+
+                    // Step 2: Execute batch append
                     try
                     {
-                        await _snapshotBatchStore.AddManyAsync(snapshotsToSave, cancellationToken).ConfigureAwait(false);
+                        await AppendWriteJobsAsync(writeJobsArray, parallelBatchAppendOptions, cancellationToken).ConfigureAwait(false);
                     }
-                    catch (Exception ex)
+                    catch
                     {
-                        // Snapshot persistence is an optimization only; event commits are already durable.
-                        // Keep SaveManyAsync successful even when snapshot storage is unavailable.
-                        if (_logger.IsWarningEnabled)
+                        // A parallel sub-batch may have committed before another sub-batch failed.
+                        foreach (var job in writeJobsArray)
                         {
-                            _logger.LogWarning(
-                                "Snapshot persistence failed for {SnapshotCount} aggregate(s) after successful event commits. Aggregate IDs: [{AggregateIds}]. Error: {ErrorType}: {ErrorMessage}",
-                                snapshotsToSave.Count,
-                                string.Join(", ", snapshotsToSave.Keys),
-                                ex.GetType().Name,
-                                ex.Message);
+                            ReconcileWrite(aggregateByPartitionId[job.PartitionId], job);
+                        }
+
+                        throw;
+                    }
+
+                    var snapshotsToSave = new Dictionary<string, SnapshotInfo>();
+
+                    foreach (var job in writeJobsArray)
+                    {
+                        var aggregate = aggregateByPartitionId[job.PartitionId];
+                        listOfAggregateSaveResult.Add(MapJobResult(job, aggregate.Id));
+
+                        var committed = ReconcileWrite(aggregate, job);
+                        if (committed && _snapshotBatchStore != null && aggregate is ISnapshottable snapshottable)
+                        {
+                            SnapshotInfo snapshot;
+                            try
+                            {
+                                snapshot = snapshottable.GetSnapshot();
+                            }
+                            catch (Exception ex)
+                            {
+                                // The events have committed. Continue reconciling the remaining aggregates.
+                                if (_logger.IsWarningEnabled)
+                                {
+                                    _logger.LogWarning(
+                                        "Snapshot creation failed for aggregate {AggregateId} after commit. Error: {ErrorType}: {ErrorMessage}",
+                                        aggregate.Id, ex.GetType().Name, ex.Message);
+                                }
+                                continue;
+                            }
+
+                            snapshotsToSave[aggregate.Id] = snapshot;
+                        }
+                    }
+
+                    // Step 4: Save snapshots in batch (best-effort)
+                    if (_snapshotBatchStore != null && snapshotsToSave.Count > 0)
+                    {
+                        try
+                        {
+                            await _snapshotBatchStore.AddManyAsync(snapshotsToSave, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            // Snapshot persistence is an optimization only; event commits are already durable.
+                            // Keep SaveManyAsync successful even when snapshot storage is unavailable.
+                            if (_logger.IsWarningEnabled)
+                            {
+                                _logger.LogWarning(
+                                    "Snapshot persistence failed for {SnapshotCount} aggregate(s) after successful event commits. Aggregate IDs: [{AggregateIds}]. Error: {ErrorType}: {ErrorMessage}",
+                                    snapshotsToSave.Count,
+                                    string.Join(", ", snapshotsToSave.Keys),
+                                    ex.GetType().Name,
+                                    ex.Message);
+                            }
                         }
                     }
                 }
+
+                // Step 5: Return batch save result with all aggregate results
+                return new BatchSaveResult
+                {
+                    Results = listOfAggregateSaveResult
+                };
+            }
+        }
+
+        private bool ReconcileWrite(IAggregate aggregate, WriteJob job)
+        {
+            if (job.Result != WriteJob.WriteResult.Committed)
+            {
+                // Reload failed or unconfirmed writes from persistence on the next read.
+                _trackingAggregates.Remove(aggregate.Id);
+                return false;
             }
 
-            // Step 5: Return batch save result with all aggregate results
-            return new BatchSaveResult
-            {
-                Results = listOfAggregateSaveResult
-            };
+            GetEventSourcedAggregateOrThrow(aggregate).Persisted((Changeset)job.Payload);
+            return true;
         }
 
         private Task AppendWriteJobsAsync(
@@ -319,12 +369,20 @@ namespace NStore.Domain
                 if (result.EarlyResult != null)
                 {
                     listOfAggregateSaveResult.Add(result.EarlyResult);
-                    continue;
+                    if (!result.EarlyResult.Succeeded)
+                        continue;
+                }
+                else
+                {
+                    writeJobs.Add(result.Job);
                 }
 
-                writeJobs.Add(result.Job);
                 aggregateByPartitionId[aggregate.Id] = aggregate;
             }
+
+            // Track new instances only after the entire batch has been prepared successfully.
+            foreach (var entry in aggregateByPartitionId)
+                _trackingAggregates[entry.Key] = entry.Value;
         }
 
         /// <summary>
@@ -333,7 +391,10 @@ namespace NStore.Domain
         /// </summary>
         public void Clear()
         {
-            _trackingAggregates.Clear();
+            using (_operation.Enter())
+            {
+                _trackingAggregates.Clear();
+            }
         }
 
         private (AggregateSaveResult EarlyResult, WriteJob Job) PrepareAggregate(
@@ -347,12 +408,14 @@ namespace NStore.Domain
                 throw new ArgumentException($"Duplicate aggregate id '{aggregate.Id}' passed to SaveManyAsync");
 
             // Validate aggregate is tracked by this repository (unless it's a new aggregate)
-            if (!_trackingAggregates.ContainsKey(aggregate.Id))
+            if (_trackingAggregates.TryGetValue(aggregate.Id, out var tracked))
             {
-                if (aggregate.IsNew)
-                    _trackingAggregates[aggregate.Id] = aggregate;
-                else
-                    throw new RepositoryMismatchException($"Aggregate {aggregate.Id} was not loaded by this batch repository");
+                if (!ReferenceEquals(tracked, aggregate))
+                    throw new RepositoryMismatchException($"Aggregate {aggregate.Id} is already tracked by this batch repository");
+            }
+            else if (!aggregate.IsNew)
+            {
+                throw new RepositoryMismatchException($"Aggregate {aggregate.Id} was not loaded by this batch repository");
             }
 
             var persister = GetEventSourcedAggregateOrThrow(aggregate);
@@ -366,7 +429,7 @@ namespace NStore.Domain
             if (aggregate is IInvariantsChecker checker && checker.CheckInvariants().IsInvalid)
             {
                 // Keep failure handling consistent with concurrency failures: remove stale aggregate from tracking.
-                _trackingAggregates.TryRemove(aggregate.Id, out _);
+                _trackingAggregates.Remove(aggregate.Id);
                 return (AggregateSaveResult.InvariantFailure(aggregate.Id), null);
             }
 
