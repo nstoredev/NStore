@@ -1,0 +1,8 @@
+# GitHub runners execute the tests on the host instead of in the tests service.
+services:
+  mongo:
+    ports:
+      - "127.0.0.1:37017:27017"
+  mssql:
+    ports:
+      - "127.0.0.1:1433:1433"

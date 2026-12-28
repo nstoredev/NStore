@@ -44,10 +44,22 @@ The script also prints the results location and failing-suite hints when it fini
 | -------------------------------- | ---------- | ----------------------------------------- |
 | `NStore.Persistence.Sqlite.Tests`| SQLite     | none (runs in the SDK runner)             |
 | `NStore.Persistence.Mongo.Tests` | MongoDB    | `mongo:7`                                 |
-| `NStore.Persistence.MsSql.Tests` | SQL Server | `mcr.microsoft.com/mssql/server:2022-latest` |
+| `NStore.Persistence.MsSql.Tests` | Azure SQL Database | `mcr.microsoft.com/mssql/azure-sql-db-server:latest` |
 
 The in-memory provider is intentionally excluded — it needs no external service and
 is exercised by `NStore.Core.Tests`.
+
+## SQL Server 2022
+
+The upstream CI runs the MsSql provider suite on SQL Server 2022 for .NET 8 and
+.NET 10 before the main build. The main build and SonarCloud keep their Azure
+SQL Database coverage. To run the provider suites locally with SQL Server 2022,
+use the same image and health check as the dedicated CI job.
+
+```bash
+docker compose -f docker-compose.tests.yml -f docker/compose.sqlserver.yml up --build --exit-code-from tests
+docker compose -f docker-compose.tests.yml -f docker/compose.sqlserver.yml down
+```
 
 ## Configuration
 
