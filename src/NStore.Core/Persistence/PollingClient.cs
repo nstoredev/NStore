@@ -15,7 +15,7 @@ namespace NStore.Core.Persistence
 
             public long Processed { get; private set; }
             public int RetriesOnHole { get; private set; }
-            private bool _stopOnHole = true;
+            public bool RetryHole { get; private set; }
             public Sequencer(long lastPosition, ISubscription subscription, INStoreLogger logger)
             {
                 Position = lastPosition;
@@ -23,63 +23,31 @@ namespace NStore.Core.Persistence
                 _logger = logger;
             }
 
-            public Task<bool> OnNextAsync(IChunk chunk)
+            public async Task<bool> OnNextAsync(IChunk chunk)
             {
                 _logger.LogDebug("OnNext {Position}", chunk.Position);
 
-                if (chunk.Position != Position + 1)
+                var expectedPosition = Position + 1;
+                if (chunk.Position != expectedPosition)
                 {
-                    if (_stopOnHole)
+                    var lastMissingPosition = chunk.Position - 1;
+                    if (RetriesOnHole < 5)
                     {
+                        RetryHole = true;
                         RetriesOnHole++;
-                        _logger.LogDebug("Hole detected on {Position} - {Retries}", chunk.Position, RetriesOnHole);
-                        return Task.FromResult(false);
+                        _logger.LogDebug("Hole detected from {FirstMissingPosition} through {LastMissingPosition} - {Retries}",
+                            expectedPosition, lastMissingPosition, RetriesOnHole);
+                        return false;
                     }
-                    _logger.LogWarning("Skipping hole on {Position}", chunk.Position);
+                    _logger.LogWarning("Skipping hole from {FirstMissingPosition} through {LastMissingPosition}",
+                        expectedPosition, lastMissingPosition);
                 }
 
-                // At-least-once delivery: dispatch the chunk to the consumer FIRST and only
-                // advance our position once it completes successfully. If OnNextAsync faults
-                // or is cancelled we deliberately leave Position untouched so the next poll
-                // re-reads (redelivers) this same chunk instead of skipping it.
-                var processing = _subscription.OnNextAsync(chunk);
-                if (processing.Status == TaskStatus.RanToCompletion)
-                {
-                    // Fast path: the consumer completed synchronously (e.g. a cached
-                    // Subscription.Continue/Stop task). Acknowledge inline and reuse the cached
-                    // result task to keep this common path allocation-free.
-                    return Acknowledge(chunk, processing.Result);
-                }
-
-                // The consumer is running asynchronously, or already faulted/cancelled. Await it
-                // so that acknowledgement happens only after a successful completion; a faulted
-                // or cancelled task rethrows here before MarkProcessed runs.
-                return AwaitAndAcknowledge(processing, chunk);
-            }
-
-            private Task<bool> Acknowledge(IChunk chunk, bool shouldContinue)
-            {
-                MarkProcessed(chunk);
-                return shouldContinue ? Subscription.Continue : Subscription.Stop;
-            }
-
-            // Commits the chunk as processed: advances the position (so it will not be
-            // redelivered) and resets hole-detection state. Called only after the consumer has
-            // successfully handled the chunk.
-            private void MarkProcessed(IChunk chunk)
-            {
+                // Advance only after successful delivery, including a consumer-requested stop.
+                var shouldContinue = await _subscription.OnNextAsync(chunk).ConfigureAwait(false);
                 RetriesOnHole = 0;
-                _stopOnHole = true;
                 Position = chunk.Position;
                 Processed++;
-            }
-
-            private async Task<bool> AwaitAndAcknowledge(Task<bool> processing, IChunk chunk)
-            {
-                // If the consumer faults or cancels, the await rethrows and MarkProcessed is
-                // skipped, so Position stays on the previous chunk and delivery is retried.
-                var shouldContinue = await processing.ConfigureAwait(false);
-                MarkProcessed(chunk);
                 return shouldContinue;
             }
 
@@ -89,26 +57,22 @@ namespace NStore.Core.Persistence
 
                 Position = indexOrPosition - 1;
                 Processed = 0;
-                _stopOnHole = RetriesOnHole < 5;
+                // A failed delivery after skipping a hole waits for the next poll.
+                RetryHole = false;
                 return _subscription.OnStartAsync(indexOrPosition);
             }
 
             public Task CompletedAsync(long indexOrPosition)
             {
-                _logger.LogDebug("Completed({Position})", indexOrPosition);
-
-                if (Processed > 0)
-                {
-                    Position = indexOrPosition;
-                }
-
-                return _subscription.CompletedAsync(indexOrPosition);
+                // An empty read can complete at zero even when the poller has a saved checkpoint.
+                _logger.LogDebug("Completed({Position})", Position);
+                return _subscription.CompletedAsync(Position);
             }
 
             public Task StoppedAsync(long indexOrPosition)
             {
-                _logger.LogDebug("Stopped({Position})", indexOrPosition);
-                return _subscription.StoppedAsync(indexOrPosition);
+                _logger.LogDebug("Stopped({Position})", Position);
+                return _subscription.StoppedAsync(Position);
             }
 
             public Task OnErrorAsync(long indexOrPosition, Exception ex)
@@ -155,17 +119,26 @@ namespace NStore.Core.Persistence
 
             while (!_stopped)
             {
-                await Task.Delay(100).ConfigureAwait(false);
+                await Task.Delay(100, CancellationToken.None).ConfigureAwait(false);
             }
         }
 
-        public void Start()
+        /// <summary>Starts polling in the background.</summary>
+        public void Start() => Start(null);
+
+        /// <summary>
+        /// Starts polling. If an exception terminates the worker, the callback receives it
+        /// once on a background thread after the poller has been marked inactive.
+        /// Stopping the poller and errors handled by the subscription do not invoke the callback.
+        /// </summary>
+        public void Start(Action<Exception> onWorkerFaulted)
         {
             _source = new CancellationTokenSource();
             var token = _source.Token;
             _stopped = false;
-            Task.Run(async () =>
+            _ = Task.Run(async () =>
             {
+                Exception failure = null;
                 try
                 {
                     while (!token.IsCancellationRequested)
@@ -177,20 +150,33 @@ namespace NStore.Core.Persistence
                         }
                     }
                 }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    // Stop cancels both the active read and the delay between polls.
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
                 finally
                 {
                     _stopped = true;
                 }
-            }, CancellationToken.None) // Let the worker run its finally even if Stop cancels before it starts.
-            .ContinueWith(t =>
-            {
-                if (t.IsFaulted)
+
+                if (failure == null)
+                    return;
+
+                try
                 {
-                    var ex = t.Exception.Flatten().InnerException;
-                    _logger.LogError($"Error during Poll, first exception: {ex.Message}.\n{ex}");
+                    onWorkerFaulted?.Invoke(failure);
                 }
-            }, token)
-            .ConfigureAwait(false);
+                catch (Exception callbackError)
+                {
+                    _logger.LogError("Error in polling worker failure callback: {Error}", callbackError);
+                }
+
+                _logger.LogError("Polling worker failed: {Error}", failure);
+            }, CancellationToken.None); // The worker must run its finally even if Stop has already cancelled the token.
         }
 
         public async Task Poll(int timeoutInMilliseconds)
@@ -239,7 +225,7 @@ namespace NStore.Core.Persistence
                         token
                     ).ConfigureAwait(false);
 
-                    if (_sequencer.RetriesOnHole > 0)
+                    if (_sequencer.RetryHole)
                     {
                         await Task.Delay(HoleDetectionTimeout, token).ConfigureAwait(false);
                     }
@@ -251,7 +237,7 @@ namespace NStore.Core.Persistence
                             $"Polled from {start} to {_sequencer.Position}, processed {_sequencer.Processed} chunks");
                     }
                 }
-            } while (_sequencer.RetriesOnHole > 0);
+            } while (_sequencer.RetryHole);
         }
     }
 }
