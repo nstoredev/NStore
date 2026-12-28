@@ -32,10 +32,15 @@ namespace NStore.Core
             CancellationToken cancellationToken)
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var throttler = new SemaphoreSlim(maxDegreeOfParallelism);
+            using var throttler = new SemaphoreSlim(maxDegreeOfParallelism);
             var tasks = new List<Task>();
             Exception firstException = null;
-            OperationCanceledException cancellation = null;
+
+            void CancelOnFailure(Exception error)
+            {
+                if (Interlocked.CompareExchange(ref firstException, error, null) == null)
+                    cts.Cancel();
+            }
 
             try
             {
@@ -55,11 +60,9 @@ namespace NStore.Core
                         {
                             await body(item, cts.Token).ConfigureAwait(false);
                         }
-                        catch (Exception ex) when (!(ex is OperationCanceledException))
+                        catch (Exception ex)
                         {
-                            // Record the first failure and cancel remaining work
-                            Interlocked.CompareExchange(ref firstException, ex, null);
-                            cts.Cancel();
+                            CancelOnFailure(ex);
                             throw;
                         }
                         finally
@@ -69,53 +72,32 @@ namespace NStore.Core
                     }, cts.Token));
                 }
             }
-            catch (OperationCanceledException ex)
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
-                cancellation = ex;
+                // A failed writer or the caller stopped scheduling.
             }
-
-            // Wait for all already-running tasks to complete
-            cancellation = await AwaitAllTasksAsync(tasks, cancellation).ConfigureAwait(false);
-
-            throttler.Dispose();
-
-            ThrowIfFailed(firstException, cancellation);
-        }
-
-        private static async Task<OperationCanceledException> AwaitAllTasksAsync(
-            List<Task> tasks, OperationCanceledException cancellation)
-        {
-            foreach (var task in tasks)
+            catch (Exception ex)
             {
+                // Enumeration can fail while workers are waiting for cancellation.
+                CancelOnFailure(ex);
+            }
+            finally
+            {
+                // Drain accepted work before disposing the semaphore, even if enumeration failed.
                 try
                 {
-                    await task.ConfigureAwait(false);
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException ex)
+                catch (Exception) when (firstException != null || cancellationToken.IsCancellationRequested)
                 {
-                    cancellation ??= ex;
-                }
-                catch
-                {
-                    // already captured via Interlocked.CompareExchange
+                    // WhenAll may surface a sibling failure instead of the original one.
                 }
             }
 
-            return cancellation;
-        }
-
-        private static void ThrowIfFailed(Exception firstException, OperationCanceledException cancellation)
-        {
-            // Match Parallel.ForEachAsync behavior: surface the real failure,
-            // not the cancellation it triggered in sibling tasks.
+            cancellationToken.ThrowIfCancellationRequested();
             if (firstException != null)
             {
                 ExceptionDispatchInfo.Capture(firstException).Throw();
-            }
-
-            if (cancellation != null)
-            {
-                ExceptionDispatchInfo.Capture(cancellation).Throw();
             }
         }
     }

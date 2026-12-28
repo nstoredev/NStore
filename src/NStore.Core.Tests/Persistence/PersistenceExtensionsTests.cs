@@ -12,6 +12,18 @@ namespace NStore.Core.Tests.Persistence
     public class PersistenceExtensionsTests
     {
         private static readonly int[] ExpectedBatchSizes = { 1, 3, 3, 3 };
+
+        [Fact]
+        public async Task append_batch_async_accepts_the_largest_positive_batch_size()
+        {
+            var queue = new[] { new WriteJob("a", 1, "first", null), new WriteJob("b", 1, "second", null) };
+            var persistence = new Mock<IEnhancedPersistence>();
+
+            await persistence.Object.AppendBatchAsync(queue, new ParallelBatchAppendOptions { BatchSize = int.MaxValue });
+
+            persistence.Verify(x => x.AppendBatchAsync(queue, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
         [Fact]
         public async Task append_batch_async_should_validate_arguments()
         {
@@ -128,6 +140,43 @@ namespace NStore.Core.Tests.Persistence
                 .ConfigureAwait(false);
 
             Assert.Equal(expected.Message, exception.Message);
+        }
+
+        [Fact]
+        public async Task append_batch_async_should_stop_scheduling_when_a_writer_cancels()
+        {
+            var jobs = new[] { new WriteJob("a", 1, "first", null), new WriteJob("b", 1, "second", null) };
+            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 1 };
+            var persistence = new Mock<IEnhancedPersistence>();
+            persistence
+                .Setup(x => x.AppendBatchAsync(It.IsAny<WriteJob[]>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new OperationCanceledException());
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                persistence.Object.AppendBatchAsync(jobs, options, CancellationToken.None));
+
+            persistence.Verify(x => x.AppendBatchAsync(It.IsAny<WriteJob[]>(), It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [Fact]
+        public async Task append_batch_async_should_prefer_caller_cancellation_over_a_worker_failure()
+        {
+            var jobs = new[] { new WriteJob("a", 1, "first", null) };
+            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 1 };
+            var persistence = new Mock<IEnhancedPersistence>();
+            using var cancellation = new CancellationTokenSource();
+            persistence
+                .Setup(x => x.AppendBatchAsync(It.IsAny<WriteJob[]>(), It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    cancellation.Cancel();
+                    throw new InvalidOperationException("writer failed");
+                });
+
+            var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                persistence.Object.AppendBatchAsync(jobs, options, cancellation.Token));
+
+            Assert.Equal(cancellation.Token, error.CancellationToken);
         }
 
         [Fact]
