@@ -38,7 +38,7 @@ namespace NStore.Core.InMemory
         {
             if (limit <= 0)
             {
-                await PushToSubscriber(fromLowerIndexInclusive, subscription, Array.Empty<MemoryChunk>(), cancellationToken).ConfigureAwait(false);
+                await CompleteEmptyReadAsync(fromLowerIndexInclusive, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
@@ -68,7 +68,7 @@ namespace NStore.Core.InMemory
         {
             if (limit <= 0)
             {
-                return PushToSubscriber(fromUpperIndexInclusive, subscription, Array.Empty<MemoryChunk>(), cancellationToken);
+                return CompleteEmptyReadAsync(fromUpperIndexInclusive, subscription, cancellationToken);
             }
 
             MemoryChunk[] result;
@@ -117,43 +117,57 @@ namespace NStore.Core.InMemory
             }
         }
 
+        internal Task CompleteEmptyReadAsync(long start, ISubscription subscription, CancellationToken cancellationToken)
+        {
+            return PushToSubscriber(start, subscription, Array.Empty<MemoryChunk>(), cancellationToken);
+        }
+
         private async Task PushToSubscriber(
             long start,
             ISubscription subscription,
             IEnumerable<MemoryChunk> chunks,
             CancellationToken cancellationToken)
         {
-            long index = 0;
+            long attemptedIndex = 0;
+            long acknowledgedIndex = 0;
+            var stopped = false;
 
             await subscription.OnStartAsync(start).ConfigureAwait(false);
 
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 foreach (var chunk in chunks)
                 {
-                    index = chunk.Index;
+                    attemptedIndex = chunk.Index;
                     await _networkSimulator.WaitFast().ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
 
-                    if (!await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false))
+                    var shouldContinue = await subscription.OnNextAsync(Clone(chunk)).ConfigureAwait(false);
+                    acknowledgedIndex = attemptedIndex;
+                    if (!shouldContinue)
                     {
-                        await subscription.CompletedAsync(index).ConfigureAwait(false);
-                        return;
+                        stopped = true;
+                        break;
                     }
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(index).ConfigureAwait(false);
-                return;
+                stopped = true;
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(index, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedIndex, e).ConfigureAwait(false);
                 return;
             }
 
-            await subscription.CompletedAsync(index).ConfigureAwait(false);
+            // A failing terminal callback must not trigger another terminal callback.
+            if (stopped)
+                await subscription.StoppedAsync(acknowledgedIndex).ConfigureAwait(false);
+            else
+                await subscription.CompletedAsync(acknowledgedIndex).ConfigureAwait(false);
         }
 
         public Boolean Write(MemoryChunk chunk)
