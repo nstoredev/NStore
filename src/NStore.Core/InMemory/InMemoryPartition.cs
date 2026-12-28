@@ -42,14 +42,19 @@ namespace NStore.Core.InMemory
                 return;
             }
 
+            MemoryChunk[] result;
             _lockSlim.EnterReadLock();
-
-            var result = Chunks
-                .Where(x => x.Index >= fromLowerIndexInclusive && x.Index <= toUpperIndexInclusive)
-                .Take(limit)
-                .ToArray();
-
-            _lockSlim.ExitReadLock();
+            try
+            {
+                result = Chunks
+                    .Where(x => x.Index >= fromLowerIndexInclusive && x.Index <= toUpperIndexInclusive)
+                    .Take(limit)
+                    .ToArray();
+            }
+            finally
+            {
+                _lockSlim.ExitReadLock();
+            }
             await PushToSubscriber(fromLowerIndexInclusive, subscription, result, cancellationToken).ConfigureAwait(false);
         }
         
@@ -66,30 +71,37 @@ namespace NStore.Core.InMemory
                 return PushToSubscriber(fromUpperIndexInclusive, subscription, Array.Empty<MemoryChunk>(), cancellationToken);
             }
 
+            MemoryChunk[] result;
             _lockSlim.EnterReadLock();
-
-            var result = Chunks.Reverse()
-                .Where(x => x.Index <= fromUpperIndexInclusive && x.Index >= toLowerIndexInclusive)
-                .Take(limit)
-                .ToArray();
-
-            _lockSlim.ExitReadLock();
+            try
+            {
+                result = Chunks.Reverse()
+                    .Where(x => x.Index <= fromUpperIndexInclusive && x.Index >= toLowerIndexInclusive)
+                    .Take(limit)
+                    .ToArray();
+            }
+            finally
+            {
+                _lockSlim.ExitReadLock();
+            }
 
             return PushToSubscriber(fromUpperIndexInclusive, subscription, result, cancellationToken);
         }
 
-        public Task<IChunk> Peek(long maxValue, CancellationToken cancellationToken)
+        public IChunk Peek(long maxValue)
         {
+            MemoryChunk chunk;
             _lockSlim.EnterReadLock();
+            try
+            {
+                chunk = Chunks.LastOrDefault(x => x.Index <= maxValue);
+            }
+            finally
+            {
+                _lockSlim.ExitReadLock();
+            }
 
-            var chunk = Chunks.Reverse()
-                .Where(x => x.Index <= maxValue)
-                .Take(1)
-                .SingleOrDefault();
-
-            _lockSlim.ExitReadLock();
-
-            return Task.FromResult((IChunk)Clone(chunk));
+            return Clone(chunk);
         }
 
         public MemoryChunk GetLastChunk()
@@ -228,44 +240,20 @@ namespace NStore.Core.InMemory
             }
         }
 
-        public IChunk PeekSync(long maxValue, Func<MemoryChunk, MemoryChunk> clone)
+        public IChunk GetByOperationId(string operationId)
         {
+            MemoryChunk chunk;
             _lockSlim.EnterReadLock();
             try
             {
-                var chunk = Chunks.Reverse()
-                    .Where(x => x.Index <= maxValue)
-                    .Take(1)
-                    .SingleOrDefault();
-                return clone(chunk);
+                _operations.TryGetValue(operationId, out chunk);
             }
             finally
             {
                 _lockSlim.ExitReadLock();
             }
-        }
 
-        public IChunk GetByOperationIdSync(string operationId, Func<MemoryChunk, MemoryChunk> clone)
-        {
-            _lockSlim.EnterReadLock();
-            try
-            {
-                _operations.TryGetValue(operationId, out MemoryChunk chunk);
-                return clone(chunk);
-            }
-            finally
-            {
-                _lockSlim.ExitReadLock();
-            }
-        }
-
-        public Task<IChunk> GetByOperationId(string operationId)
-        {
-            _lockSlim.EnterReadLock();
-            _operations.TryGetValue(operationId, out MemoryChunk chunk);
-            _lockSlim.ExitReadLock();
-
-            return Task.FromResult((IChunk)Clone(chunk));
+            return Clone(chunk);
         }
 
         protected virtual void Dispose(bool disposing)
