@@ -1,7 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Data.Common;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using Microsoft.Data.Sqlite;
 using System.Threading;
 using System.Threading.Tasks;
@@ -49,20 +49,6 @@ namespace NStore.Persistence.Sqlite
             }
         }
 
-        private async Task<IList<IChunk>> LoadBuffer(DbCommand command, CancellationToken cancellationToken)
-        {
-            var list = new List<IChunk>();
-            using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
-            {
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    list.Add(ReadChunk(reader));
-                }
-            }
-
-            return list;
-        }
-
         public async Task ReadAllAsync(
             long fromPositionInclusive,
             ISubscription subscription,
@@ -70,62 +56,91 @@ namespace NStore.Persistence.Sqlite
             CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
+            if (limit <= 0)
+            {
+                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
             var top = Math.Min(limit, 200);
             var sql = _options.GetReadAllChunksSql(top);
 
             await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
-            var lastPosition = fromPositionInclusive;
+            long attemptedPosition = 0;
+            long acknowledgedPosition = 0;
             int readcount = 0;
 
             try
             {
-                while (true)
+                while (readcount < limit)
                 {
-                    IList<IChunk> buffer = null;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var buffer = new List<IChunk>();
+                    ExceptionDispatchInfo decodeFailure = null;
 
                     using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
                     {
                         using (var command = context.CreateCommand(sql))
                         {
                             context.AddParam(command, "@fromPositionInclusive", fromPositionInclusive);
-                            buffer = await LoadBuffer(command, cancellationToken).ConfigureAwait(false);
+                            using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+                            {
+                                while (buffer.Count < limit - readcount && await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                                {
+                                    // Decode only the requested range and retain the failing row for OnErrorAsync.
+                                    attemptedPosition = reader.GetInt64(0);
+                                    try
+                                    {
+                                        buffer.Add(ReadChunk(reader));
+                                    }
+                                    catch (Exception error) when (buffer.Count > 0)
+                                    {
+                                        // Deliver the valid prefix before reporting the unreadable row.
+                                        decodeFailure = ExceptionDispatchInfo.Capture(error);
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
 
                     if (buffer.Count == 0)
                     {
-                        await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
-                        return;
+                        break;
                     }
 
+                    var lastReadPosition = attemptedPosition;
                     foreach (var chunk in buffer)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         readcount++;
 
-                        lastPosition = chunk.Position;
-                        if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
+                        attemptedPosition = chunk.Position;
+                        var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
+                        acknowledgedPosition = attemptedPosition;
+                        if (!shouldContinue)
                         {
-                            await subscription.StoppedAsync(chunk.Position).ConfigureAwait(false);
-                            return;
-                        }
-
-                        if (readcount == limit)
-                        {
-                            await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
+                            await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
                             return;
                         }
                     }
 
-                    fromPositionInclusive = lastPosition + 1;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    attemptedPosition = lastReadPosition;
+                    decodeFailure?.Throw();
+                    fromPositionInclusive = acknowledgedPosition + 1;
                 }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(lastPosition).ConfigureAwait(false);
+                await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(lastPosition, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(attemptedPosition, e).ConfigureAwait(false);
             }
         }
 
