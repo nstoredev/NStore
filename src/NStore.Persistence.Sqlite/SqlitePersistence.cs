@@ -14,7 +14,7 @@ namespace NStore.Persistence.Sqlite
     public class SqlitePersistence : AbstractSqlPersistence, IPersistence, IEnhancedPersistence, IAsyncDisposable, IDisposable
     {
         private bool _disposed = false;
-        private const int DUPLICATED_INDEX_EXCEPTION = 19;
+        private const int SQLITE_CONSTRAINT_UNIQUE = 2067;
         private const int SQLITE_BUSY = 5;
         private const int SQLITE_LOCKED = 6;
         private const int SQLITE_IOERR = 10;
@@ -132,7 +132,7 @@ namespace NStore.Persistence.Sqlite
         protected override bool IsDuplicatedStreamOperation(Exception exception)
         {
             return exception is SqliteException ex &&
-                   ex.SqliteErrorCode == DUPLICATED_INDEX_EXCEPTION &&
+                   ex.SqliteExtendedErrorCode == SQLITE_CONSTRAINT_UNIQUE &&
                    ex.Message.Contains(".PartitionId") &&
                    ex.Message.Contains(".OperationId");
         }
@@ -140,7 +140,7 @@ namespace NStore.Persistence.Sqlite
         protected override bool IsDuplicatedStreamIndex(Exception exception)
         {
             return exception is SqliteException ex &&
-                   ex.SqliteErrorCode == DUPLICATED_INDEX_EXCEPTION &&
+                   ex.SqliteExtendedErrorCode == SQLITE_CONSTRAINT_UNIQUE &&
                    ex.Message.Contains(".PartitionId") &&
                    ex.Message.Contains(".Index");
         }
@@ -274,19 +274,25 @@ namespace NStore.Persistence.Sqlite
         public async Task AppendBatchAsync(WriteJob[] queue, CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            var chunks = queue.Select(x =>
+            var pending = new (SqlChunk Chunk, byte[] SerializedPayload, WriteJob.WriteResult Duplicate)[queue.Length];
+            for (var i = 0; i < queue.Length; i++)
             {
-                var chunk = new SqlChunk
+                var job = queue[i];
+                if (job.Index < 0)
                 {
-                    PartitionId = x.PartitionId,
-                    Index = x.Index,
-                    OperationId = x.OperationId ?? Guid.NewGuid().ToString(),
-                    Payload = _options.Serializer.Serialize(x.Payload, out string serializerInfo),
+                    throw new InvalidStreamIndexException(job.PartitionId, job.Index);
+                }
+
+                pending[i].SerializedPayload = _options.Serializer.Serialize(job.Payload, out string serializerInfo);
+                pending[i].Chunk = new SqlChunk
+                {
+                    PartitionId = job.PartitionId,
+                    Index = job.Index,
+                    OperationId = job.OperationId ?? Guid.NewGuid().ToString(),
+                    Payload = job.Payload,
                     SerializerInfo = serializerInfo
                 };
-
-                return chunk;
-            }).ToArray();
+            }
 
             try
             {
@@ -296,46 +302,34 @@ namespace NStore.Persistence.Sqlite
 #else
                 using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
 #endif
+                using (var transaction = context.Connection.BeginTransaction())
                 {
-                    using (var transaction = context.Connection.BeginTransaction())
+                    for (var i = 0; i < pending.Length; i++)
                     {
-                        for (var index = 0; index < chunks.Length; index++)
+                        var chunk = pending[i].Chunk;
+                        using (var command = context.CreateCommand(sql, transaction))
                         {
-                            var chunk = chunks[index];
-                            using (var command = context.CreateCommand(sql, transaction))
+                            context.AddParam(command, "@PartitionId", chunk.PartitionId);
+                            context.AddParam(command, "@Index", chunk.Index);
+                            context.AddParam(command, "@OperationId", chunk.OperationId);
+                            context.AddParam(command, "@Payload", pending[i].SerializedPayload);
+                            context.AddParam(command, "@SerializerInfo", chunk.SerializerInfo);
+
+                            try
                             {
-                                context.AddParam(command, "@PartitionId", chunk.PartitionId);
-                                context.AddParam(command, "@Index", chunk.Index);
-                                context.AddParam(command, "@OperationId", chunk.OperationId);
-                                context.AddParam(command, "@Payload", chunk.Payload);
-                                context.AddParam(command, "@SerializerInfo", chunk.SerializerInfo);
-
-                                try
-                                {
-                                    chunk.Position = (long)await command.ExecuteScalarAsync(cancellationToken)
-                                        .ConfigureAwait(false);
-                                }
-                                catch (SqliteException ex)
-                                {
-                                    if (ex.SqliteErrorCode == DUPLICATED_INDEX_EXCEPTION)
-                                    {
-                                        if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".Index"))
-                                        {
-                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedIndex);
-                                            continue;
-                                        }
-
-                                        if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".OperationId"))
-                                        {
-                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedOperation);
-                                            continue;
-                                        }
-                                    }
-                                }
+                                chunk.Position = (long)await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                            }
+                            catch (SqliteException ex) when (IsDuplicatedStreamIndex(ex))
+                            {
+                                pending[i].Duplicate = WriteJob.WriteResult.DuplicatedIndex;
+                            }
+                            catch (SqliteException ex) when (IsDuplicatedStreamOperation(ex))
+                            {
+                                pending[i].Duplicate = WriteJob.WriteResult.DuplicatedOperation;
                             }
                         }
-                        transaction.Commit();
                     }
+                    transaction.Commit();
                 }
             }
             catch (SqliteException ex)
@@ -344,12 +338,16 @@ namespace NStore.Persistence.Sqlite
                 throw;
             }
 
-            for (var index = 0; index < queue.Length; index++)
+            // Even a duplicate can depend on an earlier insert in this transaction.
+            for (var i = 0; i < queue.Length; i++)
             {
-                var writeJob = queue[index];
-                if (writeJob.Result == WriteJob.WriteResult.None)
+                if (pending[i].Duplicate == WriteJob.WriteResult.None)
                 {
-                    writeJob.Succeeded(chunks[index]);
+                    queue[i].Succeeded(pending[i].Chunk);
+                }
+                else
+                {
+                    queue[i].Failed(pending[i].Duplicate);
                 }
             }
         }
