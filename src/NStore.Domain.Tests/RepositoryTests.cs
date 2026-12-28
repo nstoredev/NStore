@@ -5,6 +5,7 @@ using NStore.Core.Persistence;
 using NStore.Core.Snapshots;
 using NStore.Core.Streams;
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -41,6 +42,23 @@ namespace NStore.Domain.Tests
 
     public class with_empty_store : BaseRepositoryTest
     {
+        [Fact]
+        public async Task failed_headers_should_not_track_a_new_aggregate()
+        {
+            var ticket = Ticket.CreateNew("first");
+            ticket.Sale();
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                Repository.SaveAsync(ticket, "invalid", _ => throw new InvalidOperationException("Header failure")));
+
+            var replacement = Ticket.CreateNew(ticket.Id);
+            replacement.Sale();
+            await Repository.SaveAsync(replacement, "retry");
+
+            Assert.Equal(1L, replacement.Version);
+            Assert.Same(replacement, await Repository.GetByIdAsync<Ticket>(ticket.Id));
+        }
+
         [Fact]
         public async Task loading_an_aggregate_from_an_empty_stream_should_return_a_new_aggregate()
         {
@@ -296,6 +314,167 @@ namespace NStore.Domain.Tests
             networkSimulator.ShouldThrow = true;
             await Assert.ThrowsAsync<RepositoryReadException>(() =>
               Repository.GetByIdAsync<CounterAggregate>("Counter_1")).ConfigureAwait(false);
+        }
+
+        [Fact]
+        public async Task repository_should_not_poison_cache_after_read_exception()
+        {
+            await Setup().ConfigureAwait(false);
+
+            networkSimulator.ShouldThrow = true;
+            await Assert.ThrowsAsync<RepositoryReadException>(() =>
+                Repository.GetByIdAsync<CounterAggregate>("Counter_1")).ConfigureAwait(false);
+
+            networkSimulator.ShouldThrow = false;
+            var counter = await Repository.GetByIdAsync<CounterAggregate>("Counter_1").ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(1, counter.Version);
+        }
+
+        [Fact]
+        public async Task repository_should_not_poison_cache_after_stale_snapshot()
+        {
+            _persistence = new InMemoryPersistence(new InMemoryPersistenceOptions());
+            var snapshotStore = new DefaultSnapshotStore(new InMemoryPersistence(new InMemoryPersistenceOptions()));
+            await snapshotStore.AddAsync("Counter_Stale", new SnapshotInfo("Counter_Stale", 1, new CounterAggregateState(), "1")).ConfigureAwait(false);
+            var repo = new Repository(AggregateFactory, Streams, snapshotStore);
+
+            await Assert.ThrowsAsync<StaleSnapshotException>(() =>
+                repo.GetByIdAsync<CounterAggregate>("Counter_Stale")).ConfigureAwait(false);
+
+            await Persistence.AppendAsync("Counter_Stale", 1, new Changeset(1, new object[] { new CounterIncremented() })).ConfigureAwait(false);
+
+            var counter = await repo.GetByIdAsync<CounterAggregate>("Counter_Stale").ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(1, counter.Version);
+        }
+
+        [Fact]
+        public async Task repository_should_not_poison_cache_when_read_is_cancelled()
+        {
+            using var cts = new CancellationTokenSource();
+            var simulator = new CancellingNetworkSimulator(cts, cancelOnWaitFastCall: 2);
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions
+            {
+                NetworkSimulator = simulator
+            });
+
+            await persistence.AppendAsync("Counter_Cancel", 1, new Changeset(1, new object[] { new CounterIncremented() }), "op1", CancellationToken.None).ConfigureAwait(false);
+            await persistence.AppendAsync("Counter_Cancel", 2, new Changeset(2, new object[] { new CounterIncremented() }), "op2", CancellationToken.None).ConfigureAwait(false);
+
+            var repo = new Repository(AggregateFactory, new StreamsFactory(persistence));
+            simulator.Arm();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                repo.GetByIdAsync<CounterAggregate>("Counter_Cancel", cts.Token)).ConfigureAwait(false);
+
+            var counter = await repo.GetByIdAsync<CounterAggregate>("Counter_Cancel", CancellationToken.None).ConfigureAwait(false);
+
+            Assert.True(counter.IsInitialized);
+            Assert.Equal(2, counter.Version);
+        }
+
+        [Fact]
+        public async Task overlapping_reads_throw_invalid_operation_exception()
+        {
+            var network = new PausedReadSimulator();
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions { NetworkSimulator = network });
+            await persistence.AppendAsync("Counter", 1, new Changeset(1, new object[] { new CounterIncremented() }));
+            var repo = new Repository(AggregateFactory, new StreamsFactory(persistence));
+
+            var first = repo.GetByIdAsync<CounterAggregate>("Counter");
+            try
+            {
+                await network.ReadStarted.WaitAsync(TimeSpan.FromSeconds(10));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => repo.GetByIdAsync<CounterAggregate>("Counter"));
+            }
+            finally
+            {
+                network.Resume();
+            }
+
+            var loaded = await first;
+            Assert.Equal(1, loaded.Version);
+            Assert.Same(loaded, await repo.GetByIdAsync<CounterAggregate>("Counter"));
+        }
+
+        [Fact]
+        public async Task clear_during_in_flight_read_throws_invalid_operation_exception()
+        {
+            var network = new PausedReadSimulator();
+            using var persistence = new InMemoryPersistence(new InMemoryPersistenceOptions { NetworkSimulator = network });
+            await persistence.AppendAsync("Counter", 1, new Changeset(1, new object[] { new CounterIncremented() }));
+            var repo = new Repository(AggregateFactory, new StreamsFactory(persistence));
+
+            var loading = repo.GetByIdAsync<CounterAggregate>("Counter");
+            try
+            {
+                await network.ReadStarted.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Throws<InvalidOperationException>(() => repo.Clear());
+            }
+            finally
+            {
+                network.Resume();
+            }
+
+            var loaded = await loading;
+            Assert.Equal(1, loaded.Version);
+            repo.Clear();
+            Assert.NotSame(loaded, await repo.GetByIdAsync<CounterAggregate>("Counter"));
+        }
+
+        [Fact]
+        public async Task overlapping_save_throws_invalid_operation_exception()
+        {
+            var repo = new Repository(AggregateFactory, Streams);
+            var ticket = Ticket.CreateNew("first");
+            ticket.Sale();
+
+            await repo.SaveAsync(ticket, "sale", _ =>
+            {
+                Assert.Throws<InvalidOperationException>(() => repo.GetByIdAsync<Ticket>("first").GetAwaiter().GetResult());
+                Assert.Throws<InvalidOperationException>(() => repo.Clear());
+            });
+
+            Assert.Same(ticket, await repo.GetByIdAsync<Ticket>("first"));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task saving_new_aggregate_with_same_id_as_tracked_instance_throws_repository_mismatch(bool withChanges)
+        {
+            var repo = new Repository(AggregateFactory, Streams);
+            var first = Ticket.CreateNew("dup");
+            first.Sale();
+            await repo.SaveAsync(first, "sale-1");
+
+            var second = Ticket.CreateNew("dup");
+            if (withChanges) second.Sale();
+            await Assert.ThrowsAsync<RepositoryMismatchException>(() => repo.SaveAsync(second, "sale-2"));
+        }
+
+        [Fact]
+        public async Task protected_open_stream_preserves_version_until_clear()
+        {
+            var repo = new StreamOpeningRepository(AggregateFactory, Streams);
+            var first = repo.OpenForCaller("stream");
+            await first.ReadAsync(new Recorder(), 0, long.MaxValue, CancellationToken.None);
+            var reopened = repo.OpenForCaller("stream");
+            var chunk = await reopened.AppendAsync("payload", "operation", CancellationToken.None);
+            Assert.Equal(1, chunk.Index);
+            Assert.Same(first, reopened);
+            repo.Clear();
+            Assert.NotSame(first, repo.OpenForCaller("stream"));
+        }
+
+        private sealed class StreamOpeningRepository : Repository
+        {
+            public StreamOpeningRepository(IAggregateFactory factory, IStreamsFactory streams) : base(factory, streams) { }
+
+            public IStream OpenForCaller(string id) => OpenStream(id);
         }
 
         AlwaysThrowsNetworkSimulator networkSimulator;
