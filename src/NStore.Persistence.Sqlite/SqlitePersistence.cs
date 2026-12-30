@@ -70,25 +70,17 @@ namespace NStore.Persistence.Sqlite
             CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            if (limit <= 0)
-            {
-                await CompleteEmptySubscription(fromPositionInclusive, subscription, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
             var top = Math.Min(limit, 200);
             var sql = _options.GetReadAllChunksSql(top);
 
             await subscription.OnStartAsync(fromPositionInclusive).ConfigureAwait(false);
-            long attemptedPosition = 0;
-            long acknowledgedPosition = 0;
+            var lastPosition = fromPositionInclusive;
             int readcount = 0;
 
             try
             {
-                while (readcount < limit)
+                while (true)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
                     IList<IChunk> buffer = null;
 
                     using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
@@ -102,42 +94,38 @@ namespace NStore.Persistence.Sqlite
 
                     if (buffer.Count == 0)
                     {
-                        break;
+                        await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
+                        return;
                     }
 
                     foreach (var chunk in buffer)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
                         readcount++;
 
-                        attemptedPosition = chunk.Position;
-                        var shouldContinue = await subscription.OnNextAsync(chunk).ConfigureAwait(false);
-                        acknowledgedPosition = attemptedPosition;
-                        if (!shouldContinue)
+                        lastPosition = chunk.Position;
+                        if (!await subscription.OnNextAsync(chunk).ConfigureAwait(false))
                         {
-                            await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
+                            await subscription.StoppedAsync(chunk.Position).ConfigureAwait(false);
                             return;
                         }
 
                         if (readcount == limit)
                         {
-                            break;
+                            await subscription.CompletedAsync(lastPosition).ConfigureAwait(false);
+                            return;
                         }
                     }
 
-                    fromPositionInclusive = acknowledgedPosition + 1;
+                    fromPositionInclusive = lastPosition + 1;
                 }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                await subscription.CompletedAsync(acknowledgedPosition).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                await subscription.StoppedAsync(acknowledgedPosition).ConfigureAwait(false);
+                await subscription.StoppedAsync(lastPosition).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                await subscription.OnErrorAsync(attemptedPosition, e).ConfigureAwait(false);
+                await subscription.OnErrorAsync(lastPosition, e).ConfigureAwait(false);
             }
         }
 
@@ -172,28 +160,39 @@ namespace NStore.Persistence.Sqlite
             return transientErrorCodes.Contains(ex.SqliteErrorCode);
         }
 
-        private async Task<AbstractSqlContext> OpenRangeContextWithRetryAsync(CancellationToken cancellationToken)
+        /// <summary>
+        /// Executes an operation with retry logic for transient SQLite errors.
+        /// </summary>
+        /// <typeparam name="T">Return type of the operation</typeparam>
+        /// <param name="operation">The operation to execute</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <param name="operationName">Name of the operation for logging purposes</param>
+        /// <returns>Result of the operation</returns>
+        private async Task<T> ExecuteWithRetryAsync<T>(
+            Func<Task<T>> operation,
+            CancellationToken cancellationToken,
+            string operationName = null)
         {
             int attempt = 0;
             while (true)
             {
                 try
                 {
-                    return await _options.GetContextAsync(cancellationToken).ConfigureAwait(false);
+                    return await operation().ConfigureAwait(false);
                 }
-                catch (SqliteException ex) when (IsTransientError(ex) && attempt < MAX_RETRY_ATTEMPTS && !cancellationToken.IsCancellationRequested)
+                catch (SqliteException ex) when (IsTransientError(ex) && attempt < MAX_RETRY_ATTEMPTS)
                 {
                     attempt++;
                     var delay = RETRY_DELAY_MILLISECONDS * (int)Math.Pow(2, attempt - 1);
                     
                     _logger.LogWarning(
-                        $"Transient SQLite error in {nameof(ReadForwardMultiplePartitionsWithRangesAsync)} (attempt {attempt}/{MAX_RETRY_ATTEMPTS}): {ex.Message}. Retrying in {delay}ms...");
+                        $"Transient SQLite error in {operationName ?? "operation"} (attempt {attempt}/{MAX_RETRY_ATTEMPTS}): {ex.Message}. Retrying in {delay}ms...");
                     
                     await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
                 }
                 catch (SqliteException ex)
                 {
-                    _logger.LogError($"SQLite error in {nameof(ReadForwardMultiplePartitionsWithRangesAsync)} after {attempt} attempts: {ex.Message}\n{ex.StackTrace}");
+                    _logger.LogError($"SQLite error in {operationName ?? "operation"} after {attempt} attempts: {ex.Message}\n{ex.StackTrace}");
                     throw;
                 }
             }
@@ -275,27 +274,19 @@ namespace NStore.Persistence.Sqlite
         public async Task AppendBatchAsync(WriteJob[] queue, CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            var chunks = new SqlChunk[queue.Length];
-            var serializedPayloads = new byte[queue.Length][];
-            var duplicateResults = new WriteJob.WriteResult[queue.Length];
-            for (var index = 0; index < queue.Length; index++)
+            var chunks = queue.Select(x =>
             {
-                var x = queue[index];
-                if (x.Index < 0)
-                {
-                    throw new InvalidStreamIndexException(x.PartitionId, x.Index);
-                }
-
-                serializedPayloads[index] = _options.Serializer.Serialize(x.Payload, out string serializerInfo);
-                chunks[index] = new SqlChunk
+                var chunk = new SqlChunk
                 {
                     PartitionId = x.PartitionId,
                     Index = x.Index,
                     OperationId = x.OperationId ?? Guid.NewGuid().ToString(),
-                    Payload = x.Payload,
+                    Payload = _options.Serializer.Serialize(x.Payload, out string serializerInfo),
                     SerializerInfo = serializerInfo
                 };
-            }
+
+                return chunk;
+            }).ToArray();
 
             try
             {
@@ -316,7 +307,7 @@ namespace NStore.Persistence.Sqlite
                                 context.AddParam(command, "@PartitionId", chunk.PartitionId);
                                 context.AddParam(command, "@Index", chunk.Index);
                                 context.AddParam(command, "@OperationId", chunk.OperationId);
-                                context.AddParam(command, "@Payload", serializedPayloads[index]);
+                                context.AddParam(command, "@Payload", chunk.Payload);
                                 context.AddParam(command, "@SerializerInfo", chunk.SerializerInfo);
 
                                 try
@@ -330,18 +321,16 @@ namespace NStore.Persistence.Sqlite
                                     {
                                         if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".Index"))
                                         {
-                                            duplicateResults[index] = WriteJob.WriteResult.DuplicatedIndex;
+                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedIndex);
                                             continue;
                                         }
 
                                         if (ex.Message.Contains(".PartitionId") && ex.Message.Contains(".OperationId"))
                                         {
-                                            duplicateResults[index] = WriteJob.WriteResult.DuplicatedOperation;
+                                            queue[index].Failed(WriteJob.WriteResult.DuplicatedOperation);
                                             continue;
                                         }
                                     }
-
-                                    throw;
                                 }
                             }
                         }
@@ -358,14 +347,9 @@ namespace NStore.Persistence.Sqlite
             for (var index = 0; index < queue.Length; index++)
             {
                 var writeJob = queue[index];
-                var duplicateResult = duplicateResults[index];
-                if (duplicateResult == WriteJob.WriteResult.None)
+                if (writeJob.Result == WriteJob.WriteResult.None)
                 {
                     writeJob.Succeeded(chunks[index]);
-                }
-                else
-                {
-                    writeJob.Failed(duplicateResult);
                 }
             }
         }
@@ -382,53 +366,56 @@ namespace NStore.Persistence.Sqlite
             if (!requests.Any())
             {
                 _logger.LogDebug("ReadForwardMultiplePartitionsWithRangesAsync called with empty partition requests");
-                await CompleteEmptySubscription(0, subscription, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             _logger.LogDebug($"Reading {requests.Count} partition(s) with individual ranges");
 
-            var sql = _options.GetRangeMultiplePartitionWithRangesSelectChunksSql(requests);
-
-            if (string.IsNullOrEmpty(sql))
+            await ExecuteWithRetryAsync(async () =>
             {
-                _logger.LogWarning("Generated SQL query is empty");
-                return;
-            }
+                var sql = _options.GetRangeMultiplePartitionWithRangesSelectChunksSql(requests);
 
-            _logger.LogDebug($"Generated SQL query with {requests.Count} UNION ALL clauses");
-
-            var startIndex = requests.Min(r => r.FromPartitionIndexInclusive);
-#if NET8_0_OR_GREATER
-            await using (var context = await OpenSubscriptionContextAsync(OpenRangeContextWithRetryAsync, startIndex, subscription, cancellationToken).ConfigureAwait(false))
-#else
-            using (var context = await OpenSubscriptionContextAsync(OpenRangeContextWithRetryAsync, startIndex, subscription, cancellationToken).ConfigureAwait(false))
-#endif
-            {
-                if (context == null) return;
-                using (var command = context.CreateCommand(sql))
+                if (string.IsNullOrEmpty(sql))
                 {
-                    // Add parameters for each partition request
-                    for (int i = 0; i < requests.Count; i++)
-                    {
-                        var request = requests[i];
-                        context.AddParam(command, $"@p{i}", request.PartitionId);
-
-                        if (request.FromPartitionIndexInclusive > 0)
-                        {
-                            context.AddParam(command, $"@from{i}", request.FromPartitionIndexInclusive);
-                        }
-
-                        if (request.ToPartitionIndexInclusive != long.MaxValue)
-                        {
-                            context.AddParam(command, $"@to{i}", request.ToPartitionIndexInclusive);
-                        }
-                    }
-
-                    await PushToSubscriber(command, startIndex, subscription, false, cancellationToken)
-                        .ConfigureAwait(false);
+                    _logger.LogWarning("Generated SQL query is empty");
+                    return true;
                 }
-            }
+
+                _logger.LogDebug($"Generated SQL query with {requests.Count} UNION ALL clauses");
+
+#if NET8_0_OR_GREATER
+                await using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
+#else
+                using (var context = await _options.GetContextAsync(cancellationToken).ConfigureAwait(false))
+#endif
+                {
+                    using (var command = context.CreateCommand(sql))
+                    {
+                        // Add parameters for each partition request
+                        for (int i = 0; i < requests.Count; i++)
+                        {
+                            var request = requests[i];
+                            context.AddParam(command, $"@p{i}", request.PartitionId);
+
+                            if (request.FromPartitionIndexInclusive > 0)
+                            {
+                                context.AddParam(command, $"@from{i}", request.FromPartitionIndexInclusive);
+                            }
+
+                            if (request.ToPartitionIndexInclusive != long.MaxValue)
+                            {
+                                context.AddParam(command, $"@to{i}", request.ToPartitionIndexInclusive);
+                            }
+                        }
+
+                        // Use the minimum from index as the starting position for subscription
+                        var startIndex = requests.Min(r => r.FromPartitionIndexInclusive);
+                        await PushToSubscriber(command, startIndex, subscription, false, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
+                return true;
+            }, cancellationToken, "ReadForwardMultiplePartitionsWithRangesAsync").ConfigureAwait(false);
         }
 
 #if NET8_0_OR_GREATER

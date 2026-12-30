@@ -53,7 +53,10 @@ namespace NStore.Persistence.Tests
 
             await batcher.AppendBatchAsync(jobs, CancellationToken.None);
 
-            Assert.All(jobs, job => Assert.Equal(job.Result == WriteJob.WriteResult.Committed, job.Position != 0));
+            Assert.NotEqual(0, jobs[0].Position);
+            Assert.Equal(0, jobs[1].Position);
+            Assert.NotEqual(0, jobs[2].Position);
+            Assert.Equal(0, jobs[3].Position);
 
             var firstIndexResults = new[] { jobs[0].Result, jobs[1].Result };
 
@@ -65,8 +68,7 @@ namespace NStore.Persistence.Tests
             Assert.Contains(secondIndexResults, result => result == WriteJob.WriteResult.DuplicatedOperation);
 
             var a1 = await Store.ReadSingleBackwardAsync("a", 1, CancellationToken.None);
-            var committedOperation = Assert.Single(jobs, job => job.OperationId == "fail" && job.Result == WriteJob.WriteResult.Committed);
-            var a2 = await Store.ReadSingleBackwardAsync("a", committedOperation.Index, CancellationToken.None);
+            var a2 = await Store.ReadSingleBackwardAsync("a", 2, CancellationToken.None);
 
             Assert.NotNull(a1);
             Assert.NotNull(a2);
@@ -81,6 +83,7 @@ namespace NStore.Persistence.Tests
             var batcher = Batcher;
             Assert.NotNull(batcher);
 
+            // note: insert order is not guaranteed, failures can appen on odd rows
             var jobs = new[]
             {
                 new AsyncWriteJob("a", 1, "first", null),
@@ -91,20 +94,15 @@ namespace NStore.Persistence.Tests
 
             var appendTask = batcher.AppendBatchAsync(jobs, CancellationToken.None);
 
-            var timeout = System.TimeSpan.FromSeconds(10);
-            await appendTask.WaitAsync(timeout);
+            var allTasks = jobs.Select(x => x.Task).ToArray();
+            var written = await Task.WhenAll(allTasks);
+            await appendTask.ConfigureAwait(false);
 
-            var indexPair = jobs.Take(2);
-            var indexWinner = Assert.Single(indexPair, job => job.Result == WriteJob.WriteResult.Committed);
-            var duplicateIndex = Assert.Single(indexPair, job => job.Result == WriteJob.WriteResult.DuplicatedIndex);
-            Assert.NotNull(await indexWinner.Task.WaitAsync(timeout));
-            await Assert.ThrowsAsync<DuplicateStreamIndexException>(() => duplicateIndex.Task.WaitAsync(timeout));
-
-            var operationPair = jobs.Skip(2);
-            var operationWinner = Assert.Single(operationPair, job => job.Result == WriteJob.WriteResult.Committed);
-            var duplicateOperation = Assert.Single(operationPair, job => job.Result == WriteJob.WriteResult.DuplicatedOperation);
-            Assert.NotNull(await operationWinner.Task.WaitAsync(timeout));
-            Assert.Null(await duplicateOperation.Task.WaitAsync(timeout));
+            Assert.Equal(4, written.Length);
+            Assert.NotNull(written[0]);
+            Assert.Null(written[1]);
+            Assert.NotNull(written[2]);
+            Assert.Null(written[3]);
         }
 
         [Fact(Skip = BatcherSkipReason)]

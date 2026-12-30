@@ -5,12 +5,8 @@ using System.Threading.Tasks;
 namespace NStore.Domain
 {
     /// <summary>
-    /// Stateful, scoped Unit-of-Work repository for loading and saving aggregates.
+    /// Stateful (thread unsafe) repository
     /// </summary>
-    /// <remarks>
-    /// Implementations are <strong>not</strong> thread-safe and do not support concurrent or
-    /// overlapping asynchronous operations on the same instance.
-    /// </remarks>
     public interface IRepository
     {
         Task<T> GetByIdAsync<T>(string id) where T : IAggregate;

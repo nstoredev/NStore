@@ -1,5 +1,5 @@
 ﻿using System.Data.Common;
-using Microsoft.Data.SqlClient;
+using System.Data.SqlClient;
 using System.Threading;
 using System.Threading.Tasks;
 using NStore.BaseSqlPersistence;

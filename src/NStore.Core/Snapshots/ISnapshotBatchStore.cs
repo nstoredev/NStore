@@ -84,12 +84,11 @@ namespace NStore.Core.Snapshots
         );
 
         /// <summary>
-        /// Submits multiple snapshots for best-effort storage.
+        /// Stores multiple snapshots in a single operation using best-effort semantics.
         /// </summary>
         /// <param name="snapshots">Dictionary mapping partition IDs to their snapshot information.</param>
         /// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
-        /// <returns>For a buffered store, the task completes once the batch has been accepted for background writing.
-        /// For a store that writes immediately, it completes after the write attempts finish.</returns>
+        /// <returns>A task representing the asynchronous operation.</returns>
         /// <remarks>
         /// <para>
         /// <strong>Best-Effort Semantics:</strong> This method attempts to store all provided snapshots
@@ -116,7 +115,6 @@ namespace NStore.Core.Snapshots
         ///     { "Order-456", new SnapshotInfo("Order-456", 10, orderState2, "v1") }
         /// };
         /// await batchStore.AddManyAsync(snapshots, cancellationToken);
-        /// // The owner awaits DisposeAsync at shutdown to drain any buffered writes.
         /// </code>
         /// </para>
         /// </remarks>
