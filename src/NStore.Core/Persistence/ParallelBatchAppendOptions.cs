@@ -2,24 +2,27 @@ using System;
 
 namespace NStore.Core.Persistence;
 
-public sealed class ParallelBatchAppendOptions
+/// <summary>Immutable limits for splitting and appending a batch of write jobs.</summary>
+public sealed record ParallelBatchAppendOptions
 {
-    public int BatchSize { get; set; } = 1000;
-
-    public int MaxWriters { get; set; } = 4;
-
-    /// <summary>Reads the batch size and writer limit once and validates the values for one append operation.</summary>
-    internal static (int BatchSize, int MaxWriters) GetValidatedValues(ParallelBatchAppendOptions options)
+    /// <summary>Creates limits for a parallel batch append.</summary>
+    /// <param name="batchSize">Maximum number of jobs per batch. Defaults to 1000.</param>
+    /// <param name="maxWriters">Maximum number of concurrent writers. Defaults to 4.</param>
+    /// <exception cref="ArgumentOutOfRangeException">Either limit is zero or negative.</exception>
+    public ParallelBatchAppendOptions(int batchSize = 1000, int maxWriters = 4)
     {
-        if (options == null) throw new ArgumentNullException(nameof(options));
-
-        var batchSize = options.BatchSize;
-        var maxWriters = options.MaxWriters;
         if (batchSize <= 0)
-            throw new ArgumentOutOfRangeException(nameof(options), batchSize, "BatchSize must be greater than zero.");
+            throw new ArgumentOutOfRangeException(nameof(batchSize), batchSize, "Batch size must be greater than zero.");
         if (maxWriters <= 0)
-            throw new ArgumentOutOfRangeException(nameof(options), maxWriters, "MaxWriters must be greater than zero.");
+            throw new ArgumentOutOfRangeException(nameof(maxWriters), maxWriters, "Writer count must be greater than zero.");
 
-        return (batchSize, maxWriters);
+        BatchSize = batchSize;
+        MaxWriters = maxWriters;
     }
+
+    /// <summary>Maximum number of jobs per batch.</summary>
+    public int BatchSize { get; }
+
+    /// <summary>Maximum number of concurrent writers.</summary>
+    public int MaxWriters { get; }
 }

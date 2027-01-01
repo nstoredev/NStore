@@ -19,7 +19,7 @@ namespace NStore.Core.Tests.Persistence
             var queue = new[] { new WriteJob("a", 1, "first", null), new WriteJob("b", 1, "second", null) };
             var persistence = new Mock<IEnhancedPersistence>();
 
-            await persistence.Object.AppendBatchAsync(queue, new ParallelBatchAppendOptions { BatchSize = int.MaxValue });
+            await persistence.Object.AppendBatchAsync(queue, new ParallelBatchAppendOptions(batchSize: int.MaxValue));
 
             persistence.Verify(x => x.AppendBatchAsync(queue, It.IsAny<CancellationToken>()), Times.Once);
         }
@@ -28,7 +28,7 @@ namespace NStore.Core.Tests.Persistence
         public async Task append_batch_async_should_validate_arguments()
         {
             var queue = new[] { new WriteJob("p", 1, "payload", "op") };
-            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 1 };
+            var options = new ParallelBatchAppendOptions(batchSize: 1, maxWriters: 1);
             IEnhancedPersistence nullPersistence = null;
             var persistence = new Mock<IEnhancedPersistence>().Object;
 
@@ -56,22 +56,28 @@ namespace NStore.Core.Tests.Persistence
                             CancellationToken.None)
                         .ConfigureAwait(false))
                 .ConfigureAwait(false);
+        }
 
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
-                    await persistence.AppendBatchAsync(
-                            queue,
-                            new ParallelBatchAppendOptions { BatchSize = 0, MaxWriters = 1 },
-                            CancellationToken.None)
-                        .ConfigureAwait(false))
-                .ConfigureAwait(false);
+        [Fact]
+        public void parallel_batch_options_have_positive_defaults()
+        {
+            var options = new ParallelBatchAppendOptions();
 
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
-                    await persistence.AppendBatchAsync(
-                            queue,
-                            new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 0 },
-                            CancellationToken.None)
-                        .ConfigureAwait(false))
-                .ConfigureAwait(false);
+            Assert.Equal(1000, options.BatchSize);
+            Assert.Equal(4, options.MaxWriters);
+        }
+
+        [Theory]
+        [InlineData(0, 2, "batchSize")]
+        [InlineData(-1, 2, "batchSize")]
+        [InlineData(2, 0, "maxWriters")]
+        [InlineData(2, -1, "maxWriters")]
+        public void parallel_batch_options_reject_non_positive_limits(int batchSize, int maxWriters, string parameter)
+        {
+            var error = Assert.Throws<ArgumentOutOfRangeException>(parameter,
+                () => new ParallelBatchAppendOptions(batchSize, maxWriters));
+
+            Assert.Equal(parameter == "batchSize" ? batchSize : maxWriters, error.ActualValue);
         }
 
         [Fact]
@@ -80,11 +86,7 @@ namespace NStore.Core.Tests.Persistence
             var queue = Enumerable.Range(1, 10)
                 .Select(i => new WriteJob("p", i, $"payload-{i}", $"op-{i}"))
                 .ToArray();
-            var options = new ParallelBatchAppendOptions
-            {
-                BatchSize = 3,
-                MaxWriters = 2
-            };
+            var options = new ParallelBatchAppendOptions(batchSize: 3, maxWriters: 2);
             var observedBatchSizes = new ConcurrentBag<int>();
             var currentConcurrency = 0;
             var maxConcurrency = 0;
@@ -128,7 +130,7 @@ namespace NStore.Core.Tests.Persistence
         {
             var expected = new InvalidOperationException("boom");
             var queue = new[] { new WriteJob("p", 1, "payload", "op") };
-            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 1 };
+            var options = new ParallelBatchAppendOptions(batchSize: 1, maxWriters: 1);
             var persistence = new Mock<IEnhancedPersistence>();
 
             persistence
@@ -146,7 +148,7 @@ namespace NStore.Core.Tests.Persistence
         public async Task append_batch_async_should_stop_scheduling_when_a_writer_cancels()
         {
             var jobs = new[] { new WriteJob("a", 1, "first", null), new WriteJob("b", 1, "second", null) };
-            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 1 };
+            var options = new ParallelBatchAppendOptions(batchSize: 1, maxWriters: 1);
             var persistence = new Mock<IEnhancedPersistence>();
             persistence
                 .Setup(x => x.AppendBatchAsync(It.IsAny<WriteJob[]>(), It.IsAny<CancellationToken>()))
@@ -162,7 +164,7 @@ namespace NStore.Core.Tests.Persistence
         public async Task append_batch_async_should_prefer_caller_cancellation_over_a_worker_failure()
         {
             var jobs = new[] { new WriteJob("a", 1, "first", null) };
-            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 1 };
+            var options = new ParallelBatchAppendOptions(batchSize: 1, maxWriters: 1);
             var persistence = new Mock<IEnhancedPersistence>();
             using var cancellation = new CancellationTokenSource();
             persistence
@@ -183,7 +185,7 @@ namespace NStore.Core.Tests.Persistence
         public async Task append_batch_async_should_propagate_cancellation()
         {
             var queue = new[] { new WriteJob("p", 1, "payload", "op") };
-            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 1 };
+            var options = new ParallelBatchAppendOptions(batchSize: 1, maxWriters: 1);
             var persistence = new Mock<IEnhancedPersistence>();
             using var cts = new CancellationTokenSource();
 
@@ -207,7 +209,7 @@ namespace NStore.Core.Tests.Persistence
                 new WriteJob("p2", 2, "payload-2", "op-2")
             };
 
-            var options = new ParallelBatchAppendOptions { BatchSize = 1, MaxWriters = 2 };
+            var options = new ParallelBatchAppendOptions(batchSize: 1, maxWriters: 2);
             var persistence = new Mock<IEnhancedPersistence>();
             var slowBatchStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 

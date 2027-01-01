@@ -301,25 +301,12 @@ namespace NStore.Domain
             ParallelBatchAppendOptions options,
             CancellationToken cancellationToken)
         {
-            if (options == null)
+            if (options != null && options.MaxWriters > 1 && writeJobs.Length > options.BatchSize)
             {
-                return _persistence.AppendBatchAsync(writeJobs, cancellationToken);
+                return _persistence.AppendBatchAsync(writeJobs, options, cancellationToken);
             }
 
-            if (options.BatchSize <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(options), options.BatchSize, "BatchSize must be greater than zero.");
-            }
-
-            if (options.MaxWriters <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(options), options.MaxWriters, "MaxWriters must be greater than zero.");
-            }
-
-            var shouldUseParallelAppend = options.MaxWriters > 1 && writeJobs.Length > options.BatchSize;
-            return shouldUseParallelAppend
-                ? _persistence.AppendBatchAsync(writeJobs, options, cancellationToken)
-                : _persistence.AppendBatchAsync(writeJobs, cancellationToken);
+            return _persistence.AppendBatchAsync(writeJobs, cancellationToken);
         }
 
         private void PrepareAggregates(IEnumerable<IAggregate> aggregates, string operationId, Action<IHeadersAccessor> headers, List<WriteJob> writeJobs, Dictionary<string, IAggregate> aggregateByPartitionId, List<AggregateSaveResult> listOfAggregateSaveResult)

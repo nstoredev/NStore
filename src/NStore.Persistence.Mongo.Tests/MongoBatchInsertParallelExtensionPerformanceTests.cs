@@ -30,7 +30,6 @@ namespace NStore.Persistence.Mongo.Tests
                 return;
             }
 
-            var parallelOptions = ReadParallelOptionsFromConfiguration(perfSettings);
             var partitionCount = perfSettings.PartitionCount;
             var warmupBatches = perfSettings.WarmupBatches;
             var configuredProgressEveryBatches = perfSettings.ProgressEveryBatches > 0 ? (int?)perfSettings.ProgressEveryBatches : null;
@@ -77,7 +76,7 @@ namespace NStore.Persistence.Mongo.Tests
                     configuredProgressEveryBatches,
                     mongoTargetUrl,
                     scenarioLogFile,
-                    parallelOptions,
+                    perfSettings,
                     testTimeoutToken).ConfigureAwait(false);
 
                 runResults.Add(result);
@@ -107,7 +106,7 @@ namespace NStore.Persistence.Mongo.Tests
             int? configuredProgressEveryBatches,
             string mongoTargetUrl,
             string logFile,
-            ParallelBatchAppendOptions parallelOptions,
+            MongoBatchInsertPerfSettings perfSettings,
             CancellationToken testCancellationToken)
         {
             var configuredWriterCount = ResolveEffectiveWriterCount(
@@ -115,11 +114,9 @@ namespace NStore.Persistence.Mongo.Tests
                 CalculateTotalBatches(scenario),
                 partitionCount);
 
-            var resolvedParallelOptions = new ParallelBatchAppendOptions
-            {
-                BatchSize = parallelOptions.BatchSize > 0 ? parallelOptions.BatchSize : scenario.BatchSize,
-                MaxWriters = parallelOptions.MaxWriters > 0 ? parallelOptions.MaxWriters : configuredWriterCount
-            };
+            var resolvedParallelOptions = new ParallelBatchAppendOptions(
+                batchSize: perfSettings.ParallelBatchSize > 0 ? perfSettings.ParallelBatchSize : scenario.BatchSize,
+                maxWriters: perfSettings.ParallelWriters > 0 ? perfSettings.ParallelWriters : configuredWriterCount);
 
             if (scenario.TotalChunks > int.MaxValue)
             {
