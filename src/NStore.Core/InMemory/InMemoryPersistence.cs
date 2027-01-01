@@ -8,7 +8,7 @@ using NStore.Core.Persistence;
 
 namespace NStore.Core.InMemory
 {
-    public class InMemoryPersistence : IPersistence, IEnhancedPersistence, IDisposable
+    public class InMemoryPersistence : IEnhancedPersistence, IDisposable
     {
         private bool _disposed;
         private readonly Func<object, object> _cloneFunc;
@@ -22,7 +22,6 @@ namespace NStore.Core.InMemory
         private readonly INetworkSimulator _networkSimulator;
         private readonly InMemoryPartition _emptyInMemoryPartition;
         private readonly ReaderWriterLockSlim _lockSlim = new ReaderWriterLockSlim();
-        private readonly InMemoryPersistenceOptions _options;
         private const string EmptyPartitionId = "::empty";
 
         public bool SupportsFillers => true;
@@ -41,20 +40,19 @@ namespace NStore.Core.InMemory
         {
         }
 
+        public InMemoryPersistence(InMemoryPersistenceOptions options)
+        {
+            _chunks = new MemoryChunk[1024 * 1024];
+            _cloneFunc = options.CloneFunc ?? (o => o);
+            _networkSimulator = options.NetworkSimulator ?? new NoNetworkLatencySimulator();
+            _emptyInMemoryPartition = new InMemoryPartition("::empty", _networkSimulator, Clone);
+            _partitions.TryAdd(_emptyInMemoryPartition.Id, _emptyInMemoryPartition);
+        }
+
         /// <summary>
         /// Use only for debug / test
         /// </summary>
         public IEnumerable<string> PartitionIds => _partitions.Keys.Where(x => x != EmptyPartitionId);
-
-        public InMemoryPersistence(InMemoryPersistenceOptions options)
-        {
-            _chunks = new MemoryChunk[1024 * 1024];
-            _options = options;
-            _cloneFunc = _options.CloneFunc ?? (o => o);
-            _networkSimulator = _options.NetworkSimulator ?? new NoNetworkLatencySimulator();
-            _emptyInMemoryPartition = new InMemoryPartition("::empty", _networkSimulator, Clone);
-            _partitions.TryAdd(_emptyInMemoryPartition.Id, _emptyInMemoryPartition);
-        }
 
         public Task ReadForwardAsync(
             string partitionId,
@@ -467,17 +465,7 @@ namespace NStore.Core.InMemory
         public Task<IChunk> ReadSingleBackwardAsync(string partitionId, long fromUpperIndexInclusive,
             CancellationToken cancellationToken)
         {
-            if (partitionId == null)
-            {
-                throw new ArgumentNullException(nameof(partitionId));
-            }
-
-            if (!_partitions.TryGetValue(partitionId, out var partition))
-            {
-                return Task.FromResult<IChunk>(null);
-            }
-
-            return partition.Peek(fromUpperIndexInclusive, cancellationToken);
+            return Task.FromResult(ReadSingleBackward(partitionId, fromUpperIndexInclusive));
         }
 
         private MemoryChunk Clone(MemoryChunk source)
@@ -655,16 +643,21 @@ namespace NStore.Core.InMemory
 
             await _networkSimulator.Wait().ConfigureAwait(false);
 
+            _lockSlim.EnterWriteLock();
             try
             {
-                _lockSlim.EnterWriteLock();
-                var chunkIndexInGlobalArray = position - 1;
-                if (_lastWrittenPosition < chunkIndexInGlobalArray)
+                if (position <= 0 || position - 1 > _lastWrittenPosition)
                 {
                     throw new InvalidOperationException("Chunk not found");
                 }
 
+                var chunkIndexInGlobalArray = position - 1;
                 var previousChunk = _chunks[chunkIndexInGlobalArray];
+                if (previousChunk == null)
+                {
+                    throw new InvalidOperationException("Chunk not found");
+                }
+
                 if (previousChunk.Position != position)
                 {
                     throw new Exception("Internal error. InMemory Persistence Corruption");
@@ -710,24 +703,29 @@ namespace NStore.Core.InMemory
                 // remove old
                 _partitions[previousChunk.PartitionId]
                     .Delete(previousChunk.Index, previousChunk.Index);
-
-                await _networkSimulator.Wait().ConfigureAwait(false);
-
-                return chunk;
             }
             finally
             {
                 _lockSlim.ExitWriteLock();
             }
+
+            await _networkSimulator.Wait().ConfigureAwait(false);
+
+            return chunk;
         }
 
         public async Task<IChunk> ReadOneAsync(long position, CancellationToken cancellationToken)
         {
+            await _networkSimulator.Wait().ConfigureAwait(false);
+
+            if (position <= 0)
+            {
+                return null;
+            }
+
+            _lockSlim.EnterReadLock();
             try
             {
-                await _networkSimulator.Wait().ConfigureAwait(false);
-                _lockSlim.EnterReadLock();
-
                 var globalIndex = position - 1;
 
                 if (globalIndex > _lastWrittenPosition)
@@ -795,14 +793,12 @@ namespace NStore.Core.InMemory
             string operationId,
             CancellationToken cancellationToken)
         {
-            await _networkSimulator.Wait().ConfigureAwait(false);
-
-            if (!_partitions.TryGetValue(partitionId, out var partition))
+            if (operationId != null)
             {
-                return null;
+                await _networkSimulator.Wait().ConfigureAwait(false);
             }
 
-            return await partition.GetByOperationId(operationId).ConfigureAwait(false);
+            return ReadByOperationId(partitionId, operationId);
         }
 
         public async Task ReadAllByOperationIdAsync(
@@ -907,7 +903,7 @@ namespace NStore.Core.InMemory
             if (!_partitions.TryGetValue(partitionId, out var partition))
                 return null;
 
-            return partition.PeekSync(fromUpperIndexInclusive, Clone);
+            return partition.Peek(fromUpperIndexInclusive);
         }
 
         public IChunk ReadByOperationId(
@@ -917,10 +913,15 @@ namespace NStore.Core.InMemory
             if (partitionId == null)
                 throw new ArgumentNullException(nameof(partitionId));
 
+            if (operationId == null)
+            {
+                return null;
+            }
+
             if (!_partitions.TryGetValue(partitionId, out var partition))
                 return null;
 
-            return partition.GetByOperationIdSync(operationId, Clone);
+            return partition.GetByOperationId(operationId);
         }
 
         #endregion
