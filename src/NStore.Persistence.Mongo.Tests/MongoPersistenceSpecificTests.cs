@@ -449,6 +449,45 @@ namespace NStore.Persistence.Mongo.Tests
         protected abstract bool GetUseLocalSequence();
 
         [Fact]
+        public async Task Concurrent_instances_appending_at_the_same_index_persist_only_the_winner()
+        {
+            var other = Create(false);
+            Assert.NotSame(_persistence, other);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            async Task<string> AppendAsync(IPersistence writer, string id)
+            {
+                await start.Task;
+                try
+                {
+                    var written = await writer.AppendAsync("shared", 1, $"payload-{id}", $"operation-{id}", timeout.Token);
+                    Assert.NotNull(written);
+                    return id;
+                }
+                catch (DuplicateStreamIndexException ex)
+                {
+                    Assert.Equal("shared", ex.StreamId);
+                    Assert.Equal(1, ex.StreamIndex);
+                    return null;
+                }
+            }
+
+            var first = AppendAsync(_persistence, "first");
+            var second = AppendAsync(other, "second");
+            start.SetResult();
+            var results = await Task.WhenAll(first, second).WaitAsync(timeout.Token);
+            var winner = Assert.Single(results, id => id != null);
+
+            var events = new Recorder();
+            await Store.ReadForwardAsync("shared", 0, events, long.MaxValue, int.MaxValue, timeout.Token);
+            var chunk = Assert.Single(events.Chunks);
+            Assert.Equal(1, chunk.Index);
+            Assert.Equal($"payload-{winner}", chunk.Payload);
+            Assert.Equal($"operation-{winner}", chunk.OperationId);
+        }
+
+        [Fact]
         public async Task resilient_to_multiple_persistence_write_concurrently()
         {
             IPersistence store2 = Create(false);
