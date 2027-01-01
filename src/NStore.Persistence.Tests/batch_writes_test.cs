@@ -136,11 +136,7 @@ namespace NStore.Persistence.Tests
                     operationId: $"op-{i}"))
                 .ToArray();
 
-            var options = new ParallelBatchAppendOptions
-            {
-                BatchSize = 17,
-                MaxWriters = 4,
-            };
+            var options = new ParallelBatchAppendOptions(batchSize: 17, maxWriters: 4);
 
             await batcher.AppendBatchAsync(jobs, options, CancellationToken.None).ConfigureAwait(false);
 

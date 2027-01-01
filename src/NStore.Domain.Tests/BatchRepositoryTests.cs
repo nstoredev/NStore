@@ -1408,11 +1408,7 @@ namespace NStore.Domain.Tests
         public async Task SaveManyAsync_should_use_single_append_call_when_batch_does_not_exceed_configured_batch_size()
         {
             var repository = (BatchRepository)BatchRepository;
-            var options = new ParallelBatchAppendOptions
-            {
-                BatchSize = 10,
-                MaxWriters = 4
-            };
+            var options = new ParallelBatchAppendOptions(batchSize: 10, maxWriters: 4);
 
             var aggregates = CreateChangedTickets(10);
             var result = await repository
@@ -1428,11 +1424,7 @@ namespace NStore.Domain.Tests
         public async Task SaveManyAsync_should_split_batches_when_parallel_batch_options_are_configured()
         {
             var repository = (BatchRepository)BatchRepository;
-            var options = new ParallelBatchAppendOptions
-            {
-                BatchSize = 3,
-                MaxWriters = 2
-            };
+            var options = new ParallelBatchAppendOptions(batchSize: 3, maxWriters: 2);
 
             var aggregates = CreateChangedTickets(10);
             var result = await repository

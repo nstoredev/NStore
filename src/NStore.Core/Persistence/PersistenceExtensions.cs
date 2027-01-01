@@ -38,16 +38,6 @@ public static class PersistenceExtensions
         }
 #endif
 
-        if (options.BatchSize <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), options.BatchSize, "BatchSize must be greater than zero.");
-        }
-
-        if (options.MaxWriters <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(options), options.MaxWriters, "MaxWriters must be greater than zero.");
-        }
-
         if (queue.Length == 0)
         {
             return;
@@ -72,15 +62,17 @@ public static class PersistenceExtensions
 
     private static List<WriteJob[]> SplitInBatches(WriteJob[] queue, int batchSize)
     {
-        var batchCount = (queue.Length + batchSize - 1) / batchSize;
+        var batchCount = 1 + (queue.Length - 1) / batchSize;
         var batches = new List<WriteJob[]>(batchCount);
 
-        for (var offset = 0; offset < queue.Length; offset += batchSize)
+        var offset = 0;
+        while (offset < queue.Length)
         {
             var currentBatchSize = Math.Min(batchSize, queue.Length - offset);
             var batch = new WriteJob[currentBatchSize];
             Array.Copy(queue, offset, batch, 0, currentBatchSize);
             batches.Add(batch);
+            offset += currentBatchSize;
         }
 
         return batches;

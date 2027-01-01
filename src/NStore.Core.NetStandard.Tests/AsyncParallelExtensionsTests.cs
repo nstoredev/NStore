@@ -1,6 +1,5 @@
-#if NET6_0_OR_GREATER
-#else
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -9,6 +8,57 @@ namespace NStore.Core.Tests
 {
     public class AsyncParallelExtensionsTests
     {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task foreach_async_should_cancel_and_drain_workers_when_enumeration_fails(bool throwOnCancellation)
+        {
+            var failure = new InvalidOperationException("enumeration failed");
+            var timeout = TimeSpan.FromSeconds(5);
+            using var started = new ManualResetEventSlim();
+            using var caller = new CancellationTokenSource();
+            var cancelling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            IEnumerable<int> Items()
+            {
+                yield return 1;
+                Assert.True(started.Wait(timeout));
+                throw failure;
+            }
+
+            var execution = AsyncParallelExtensions.ForEachAsync(Items(), 2, async (_, token) =>
+            {
+                using var registration = throwOnCancellation
+                    ? token.Register(() => throw new InvalidOperationException("cancellation callback failed"))
+                    : default;
+                started.Set();
+                try
+                {
+                    await Task.Delay(Timeout.Infinite, token);
+                }
+                finally
+                {
+                    cancelling.SetResult();
+                    await release.Task;
+                }
+            }, caller.Token);
+
+            try
+            {
+                await cancelling.Task.WaitAsync(timeout);
+                Assert.False(execution.IsCompleted);
+                release.SetResult();
+                Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => execution.WaitAsync(timeout)));
+            }
+            finally
+            {
+                caller.Cancel();
+                release.TrySetResult();
+            }
+        }
+
         [Fact]
         public async Task foreach_async_should_wait_for_running_tasks_before_throwing_cancellation()
         {
@@ -70,12 +120,12 @@ namespace NStore.Core.Tests
         }
 
         [Fact]
-        public async Task foreach_async_should_include_cancellation_when_worker_failure_cancels_running_work()
+        public async Task foreach_async_should_preserve_the_failure_that_cancelled_running_work()
         {
             var source = new[] { 1, 2 };
             var firstItemStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            var error = await Assert.ThrowsAsync<AggregateException>(async () =>
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
                 await AsyncParallelExtensions.ForEachAsync(
                         source,
                         maxDegreeOfParallelism: 2,
@@ -95,9 +145,7 @@ namespace NStore.Core.Tests
                     .ConfigureAwait(false))
                 .ConfigureAwait(false);
 
-            Assert.Contains(error.InnerExceptions, ex => ex is InvalidOperationException invalid && invalid.Message == "boom");
-            Assert.Contains(error.InnerExceptions, ex => ex is OperationCanceledException);
+            Assert.Equal("boom", error.Message);
         }
     }
 }
-#endif

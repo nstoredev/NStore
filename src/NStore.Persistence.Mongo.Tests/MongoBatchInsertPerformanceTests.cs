@@ -161,15 +161,6 @@ namespace NStore.Persistence.Mongo.Tests
             Output.WriteLine($"Mongo batch scenario log: {logFile}");
         }
 
-        protected static ParallelBatchAppendOptions ReadParallelOptionsFromConfiguration(MongoBatchInsertPerfSettings settings)
-        {
-            return new ParallelBatchAppendOptions
-            {
-                BatchSize = settings.ParallelBatchSize,
-                MaxWriters = settings.ParallelWriters
-            };
-        }
-
         protected static WriteJob[] CreateJobs(
             long startId,
             int batchSize,
