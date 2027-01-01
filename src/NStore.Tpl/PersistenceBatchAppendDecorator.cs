@@ -10,17 +10,17 @@ namespace NStore.Tpl
 {
     /// <summary>
     /// Decorator that batches write operations for improved performance.
-    /// Implements two-phase disposal: call <see cref="ShutdownAsync"/> for graceful async shutdown,
-    /// then <see cref="Dispose"/> for synchronous cleanup.
+    /// Prefer asynchronous disposal (<c>await using</c> / <see cref="DisposeAsync"/>).
+    /// To bound only the caller's wait, use <see cref="ShutdownAsync(CancellationToken)"/>.
     /// </summary>
     public class PersistenceBatchAppendDecorator : IPersistence, IDisposable, IAsyncDisposable
     {
         private readonly IPersistence _persistence;
-        private readonly INStoreLogger _nStoreLogger;
         private readonly BatchBlock<AsyncWriteJob> _batch;
         private readonly ActionBlock<AsyncWriteJob[]> _processor;
-        private readonly CancellationTokenSource _cts;
-        private bool _disposed;
+        private readonly CancellationTokenSource _flushCancellation;
+        private readonly Task _flushTask;
+        private readonly Lazy<Task> _shutdown;
 
         public PersistenceBatchAppendDecorator(
             IPersistence persistence,
@@ -28,31 +28,53 @@ namespace NStore.Tpl
             int batchSize,
             int flushTimeout)
         {
-            _cts = new CancellationTokenSource();
-            var batcher = (IEnhancedPersistence)persistence;
-            _batch = new BatchBlock<AsyncWriteJob>(batchSize, new GroupingDataflowBlockOptions()
+            if (flushTimeout != Timeout.Infinite && flushTimeout <= 0)
             {
-                //                BoundedCapacity = 1024,
-                CancellationToken = _cts.Token
-            });
+                throw new ArgumentOutOfRangeException(nameof(flushTimeout));
+            }
 
-            Task.Run(async () =>
-            {
-                while (!_cts.IsCancellationRequested)
-                {
-                    await Task.Delay(flushTimeout).ConfigureAwait(false);
-                    _batch.TriggerBatch();
-                }
-            });
+            var batcher = (IEnhancedPersistence)persistence;
+            _batch = new BatchBlock<AsyncWriteJob>(batchSize);
 
             _processor = new ActionBlock<AsyncWriteJob[]>
             (
-                queue => batcher.AppendBatchAsync(queue, CancellationToken.None),
+                async queue =>
+                {
+                    Exception failure = null;
+                    try
+                    {
+                        await batcher.AppendBatchAsync(queue, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        failure = exception;
+                    }
+
+                    foreach (var job in queue)
+                    {
+                        if (!job.Task.IsCompleted)
+                        {
+                            job.Fault(failure ?? new InvalidOperationException(
+                                "Batch append completed without a terminal result for this job."));
+                        }
+                    }
+
+                    if (failure != null)
+                    {
+                        try
+                        {
+                            nStoreLogger?.LogError("Batch append failed: {0}", failure);
+                        }
+                        catch (Exception)
+                        {
+                            // A broken logger must not fault the processor and strand accepted writes.
+                        }
+                    }
+                },
                 new ExecutionDataflowBlockOptions()
                 {
                     MaxDegreeOfParallelism = Environment.ProcessorCount,
-                    BoundedCapacity = 1024,
-                    CancellationToken = _cts.Token
+                    BoundedCapacity = 1024
                 }
             );
 
@@ -62,7 +84,24 @@ namespace NStore.Tpl
             });
 
             _persistence = persistence;
-            _nStoreLogger = nStoreLogger;
+            _shutdown = new Lazy<Task>(ShutdownCoreAsync);
+            _flushCancellation = new CancellationTokenSource();
+            _flushTask = FlushPeriodicallyAsync(flushTimeout, _flushCancellation.Token);
+        }
+
+        private async Task FlushPeriodicallyAsync(int flushTimeout, CancellationToken cancellationToken)
+        {
+            try
+            {
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    await Task.Delay(flushTimeout, cancellationToken).ConfigureAwait(false);
+                    _batch.TriggerBatch();
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
         }
 
         public bool SupportsFillers => _persistence.SupportsFillers;
@@ -171,9 +210,19 @@ namespace NStore.Tpl
         public async Task<IChunk> AppendAsync(string partitionId, long index, object payload, string operationId,
             CancellationToken cancellationToken)
         {
-            var job = new AsyncWriteJob(partitionId, index, payload, operationId);
+            if (index < 0)
+            {
+                throw new InvalidStreamIndexException(partitionId, index);
+            }
 
-            await _batch.SendAsync(job, cancellationToken).ConfigureAwait(false);
+            var job = new AsyncWriteJob(partitionId, index, payload, operationId, batchOwnsCompletion: true);
+
+            if (!await _batch.SendAsync(job, cancellationToken).ConfigureAwait(false))
+            {
+                throw new ObjectDisposedException(nameof(PersistenceBatchAppendDecorator),
+                    "Batch append pipeline is no longer accepting writes.");
+            }
+
             return await job.Task.ConfigureAwait(false);
         }
 
@@ -208,27 +257,60 @@ namespace NStore.Tpl
 
         /// <summary>
         /// Gracefully shuts down the batching pipeline by completing the batch queue
-        /// and waiting for all pending operations to finish.
-        /// Call this method before <see cref="Dispose"/> to ensure all writes are flushed.
+        /// and waiting for all accepted writes to drain. Concurrent and subsequent calls
+        /// await the same shared shutdown operation.
+        /// If the wait is cancelled, a subsequent <see cref="Dispose()"/> or
+        /// <see cref="DisposeAsync"/> still waits for the drain to finish.
         /// </summary>
-        /// <param name="cancellationToken">Cancellation token to abort the shutdown wait.</param>
+        /// <param name="cancellationToken">
+        /// Cancellation token that ends only the caller's wait; the shared shutdown continues
+        /// draining accepted writes in the background.
+        /// </param>
         /// <returns>A task representing the async shutdown operation.</returns>
-        public async Task ShutdownAsync(CancellationToken cancellationToken = default)
+        public Task ShutdownAsync(CancellationToken cancellationToken = default)
         {
-            _batch.Complete();
-
-            try
-            {
-                await _processor.Completion.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Expected when cancellation token is triggered
-            }
-            _cts.Cancel();
-            _cts.Dispose();
+#if NET8_0_OR_GREATER
+            return _shutdown.Value.WaitAsync(cancellationToken);
+#else
+            var shutdown = _shutdown.Value;
+            return cancellationToken.CanBeCanceled && !shutdown.IsCompleted
+                ? WaitForShutdownAsync(shutdown, cancellationToken)
+                : shutdown;
+#endif
         }
 
+#if !NET8_0_OR_GREATER
+        private static async Task WaitForShutdownAsync(Task shutdown, CancellationToken cancellationToken)
+        {
+            var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => cancelled.TrySetCanceled(cancellationToken)))
+            {
+                var completed = await Task.WhenAny(shutdown, cancelled.Task).ConfigureAwait(false);
+                await completed.ConfigureAwait(false);
+            }
+        }
+
+#endif
+
+        private async Task ShutdownCoreAsync()
+        {
+            _batch.Complete();
+            using (_flushCancellation)
+            {
+                // Complete flushes the last partial batch. Only the periodic timer needs cancellation.
+                _flushCancellation.Cancel();
+                await Task.WhenAll(_flushTask, _processor.Completion).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Synchronously waits for all accepted writes to drain and propagates any shutdown errors.
+        /// Unlike earlier versions that gave up after a 5-second timeout, a stalled provider can
+        /// block disposal indefinitely, and on threads with a <see cref="SynchronizationContext"/>,
+        /// an underlying provider that does not use <c>ConfigureAwait(false)</c> may deadlock.
+        /// Prefer <see cref="DisposeAsync"/> (<c>await using</c>). Cancelling a previous
+        /// <see cref="ShutdownAsync(CancellationToken)"/> wait does not limit this method's wait.
+        /// </summary>
         public void Dispose()
         {
             Dispose(true);
@@ -250,10 +332,7 @@ namespace NStore.Tpl
         /// </summary>
         protected virtual async ValueTask DisposeAsyncCore()
         {
-            if (_disposed) return;
-
-            await ShutdownAsync().ConfigureAwait(false);
-            _disposed = true;
+            await ShutdownAsync(CancellationToken.None).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -262,27 +341,10 @@ namespace NStore.Tpl
         /// <param name="disposing">True if called from Dispose(), false if called from finalizer.</param>
         protected virtual void Dispose(bool disposing)
         {
-            if (_disposed) return;
-
             if (disposing)
             {
-
-                // Best-effort synchronous shutdown with timeout
-                try
-                {
-                    var task = ShutdownAsync();
-                    if (!task.Wait(TimeSpan.FromSeconds(5)))
-                    {
-                        _nStoreLogger?.LogWarning("PersistenceBatchAppendDecorator synchronous disposal timed out.");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _nStoreLogger?.LogWarning($"Exception during synchronous disposal: {ex.Message}");
-                }
+                ShutdownAsync(CancellationToken.None).GetAwaiter().GetResult();
             }
-
-            _disposed = true;
         }
 
         public IReadOnlyList<IChunk> ReadForward(string partitionId, long fromLowerIndexInclusive, long toUpperIndexInclusive, int limit)
