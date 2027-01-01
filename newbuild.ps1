@@ -2,7 +2,8 @@ param(
     [string] $nugetApiKey = "",
     [bool]   $nugetPublish = $false,
     [switch] $skipInstallBuildUtils, # use -skipInstallBuildUtils as a flag (no argument needed)
-    [switch] $skiptest
+    [switch] $skiptest,
+    [string] $testSelection = "all"
 )
 
 if (-not $skipInstallBuildUtils) {
@@ -47,7 +48,7 @@ Assert-LastExecution -message "Error in restoring packages." -haltExecution $tru
 
 Write-Host "`n`n*******************TESTING SOLUTION*******************"
 
-if (-not $skiptest) {
+if (-not $skiptest -and $testSelection -ne "none") {
     $frameworkList = @(
         # "net6.0"
         "net10.0"
@@ -60,6 +61,14 @@ if (-not $skiptest) {
 
         Write-Host "Restoring test projects for framework: $tfm"
         $testProjects = Get-ChildItem -Path "$runningDirectory/src" -Recurse -File -Include '*test*.csproj', '*tests*.csproj' -ErrorAction SilentlyContinue
+
+        if ($testSelection -ne "all") {
+            $selected = $testSelection.Split(',')
+            $testProjects = @($testProjects | Where-Object { $_.BaseName -in $selected })
+            if ($testProjects.Count -ne $selected.Count) {
+                throw "Could not resolve all selected test projects: $testSelection"
+            }
+        }
 
         if ($testProjects -and $testProjects.Count -gt 0) {
             foreach ($proj in $testProjects) {
@@ -90,7 +99,7 @@ if (-not $skiptest) {
     }
 }
 else {
-    Write-Host "Skipping tests due to -skiptest flag"
+    Write-Host "Skipping tests"
 }
 
 Write-Host "\n\n*******************BUILDING SOLUTION*******************"
