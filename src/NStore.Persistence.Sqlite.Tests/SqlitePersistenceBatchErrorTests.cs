@@ -27,7 +27,7 @@ namespace NStore.Persistence.Sqlite.Tests
         {
             var id = Guid.NewGuid().ToString("N");
             _dbPath = Path.Combine(Path.GetTempPath(), $"nstore_sqlite_batch_{id}.db");
-            _connectionString = $"Data Source={_dbPath};Pooling=False";
+            _connectionString = $"Data Source={_dbPath};Pooling=False;Foreign Keys=True";
             _tableName = $"streams_{id}";
 
             var options = new SqlitePersistenceOptions(NStoreNullLoggerFactory.Instance)
@@ -69,6 +69,58 @@ namespace NStore.Persistence.Sqlite.Tests
 
             var committedFirst = await _persistence.ReadSingleBackwardAsync("ok-partition", 1, CancellationToken.None);
             Assert.Null(committedFirst);
+        }
+
+        [Theory]
+        [InlineData("Index")]
+        [InlineData("OperationId")]
+        public async Task append_batch_rolls_back_on_unique_constraint_in_another_table(string column)
+        {
+            await ExecuteSqlAsync($@"
+                CREATE TABLE audit_{_tableName} (PartitionId TEXT, [{column}] TEXT, UNIQUE(PartitionId, [{column}]));
+                INSERT INTO audit_{_tableName} VALUES ('existing', 'value');
+                CREATE TRIGGER audit_insert AFTER INSERT ON {_tableName}
+                WHEN NEW.PartitionId = 'fail-partition'
+                BEGIN
+                    INSERT INTO audit_{_tableName} VALUES ('existing', 'value');
+                END;");
+            var jobs = new[]
+            {
+                new WriteJob("ok-partition", 1, "first", "op-1"),
+                new WriteJob("fail-partition", 1, "second", "op-2")
+            };
+
+            var error = await Assert.ThrowsAsync<SqliteException>(
+                () => _persistence.AppendBatchAsync(jobs, CancellationToken.None));
+
+            Assert.Equal(2067, error.SqliteExtendedErrorCode); // SQLITE_CONSTRAINT_UNIQUE
+            Assert.All(jobs, job => Assert.Equal(WriteJob.WriteResult.None, job.Result));
+            Assert.Equal(0, await _persistence.ReadLastPositionAsync(CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task append_batch_keeps_all_results_unset_when_commit_fails()
+        {
+            // The deferred foreign key lets the insert and the duplicate run before COMMIT fails.
+            await ExecuteSqlAsync($@"
+                CREATE TABLE parent (id INTEGER PRIMARY KEY);
+                CREATE TABLE child (parentId INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+                CREATE TRIGGER insert_child AFTER INSERT ON {_tableName}
+                BEGIN
+                    INSERT INTO child VALUES (1);
+                END;");
+            var jobs = new[]
+            {
+                new WriteJob("partition", 1, "first", "op-1"),
+                new WriteJob("partition", 1, "duplicate", "op-2")
+            };
+
+            var error = await Assert.ThrowsAsync<SqliteException>(
+                () => _persistence.AppendBatchAsync(jobs, CancellationToken.None));
+
+            Assert.Equal(787, error.SqliteExtendedErrorCode); // SQLITE_CONSTRAINT_FOREIGNKEY
+            Assert.All(jobs, job => Assert.Equal(WriteJob.WriteResult.None, job.Result));
+            Assert.Equal(0, await _persistence.ReadLastPositionAsync(CancellationToken.None));
         }
 
         [Theory]
@@ -188,18 +240,23 @@ namespace NStore.Persistence.Sqlite.Tests
             Assert.Equal(WriteJob.WriteResult.DuplicatedOperation, jobs[3].Result);
         }
 
-        private async Task RejectFailPartitionAsync()
+        private Task RejectFailPartitionAsync()
         {
-            using var connection = new SqliteConnection(_connectionString);
-            await connection.OpenAsync();
-            using var command = connection.CreateCommand();
-            command.CommandText =
+            return ExecuteSqlAsync(
                 $@"CREATE TRIGGER trg_fail_insert_{_tableName}
                    BEFORE INSERT ON {_tableName}
                    WHEN NEW.PartitionId = 'fail-partition'
                    BEGIN
                        SELECT RAISE(ABORT, 'simulated failure on streams.PartitionId and streams.Index');
-                   END;";
+                   END;");
+        }
+
+        private async Task ExecuteSqlAsync(string sql)
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            await connection.OpenAsync();
+            using var command = connection.CreateCommand();
+            command.CommandText = sql;
             await command.ExecuteNonQueryAsync();
         }
     }

@@ -130,19 +130,18 @@ namespace NStore.Persistence.Sqlite
         }
 
         protected override bool IsDuplicatedStreamOperation(Exception exception)
-        {
-            return exception is SqliteException ex &&
-                   ex.SqliteExtendedErrorCode == SQLITE_CONSTRAINT_UNIQUE &&
-                   ex.Message.Contains(".PartitionId") &&
-                   ex.Message.Contains(".OperationId");
-        }
+            => IsStreamUniqueConstraint(exception, "OperationId");
 
         protected override bool IsDuplicatedStreamIndex(Exception exception)
+            => IsStreamUniqueConstraint(exception, "Index");
+
+        private bool IsStreamUniqueConstraint(Exception exception, string column)
         {
+            // A trigger can violate a unique constraint on another table with the same column names.
+            var table = _options.StreamsTableName;
             return exception is SqliteException ex &&
                    ex.SqliteExtendedErrorCode == SQLITE_CONSTRAINT_UNIQUE &&
-                   ex.Message.Contains(".PartitionId") &&
-                   ex.Message.Contains(".Index");
+                   ex.Message.EndsWith($": {table}.PartitionId, {table}.{column}'.", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
