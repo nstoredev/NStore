@@ -1254,124 +1254,125 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
 
         public async Task AppendBatchAsync(WriteJob[] queue, CancellationToken cancellationToken)
         {
-            int retry = 0;
-            var insertCount = queue.Length;
-            var lastId = await GetNextId(insertCount, cancellationToken)
-                .ConfigureAwait(false);
+            var lastId = await GetNextId(queue.Length, cancellationToken).ConfigureAwait(false);
+            var jobs = CreateWriteJobs(queue, lastId - queue.Length + 1);
+            var options = new InsertManyOptions { IsOrdered = false };
+            var attempts = 0;
 
-            var firstId = lastId - insertCount + 1;
-            List<WriteJob> writeJobs = CreateWriteJobs(queue, insertCount, firstId);
-
-            var options = new InsertManyOptions()
-            {
-                IsOrdered = false,
-            };
-
-            while (writeJobs.Count > 0 && retry < _options.BatchAppendMaxRetries)
+            while (jobs.Count > 0 && attempts < _options.BatchAppendMaxRetries)
             {
                 try
                 {
-                    await InsertBatchAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
+                    await InsertBatchAsync(jobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
                         .ConfigureAwait(false);
 
-                    foreach (var job in writeJobs)
-                    {
+                    foreach (var job in jobs)
                         job.Succeeded();
-                    }
+
                     return;
                 }
-                catch (MongoBulkWriteException<TChunk> e)
+                catch (MongoBulkWriteException<TChunk> ex)
                 {
-                    retry++;
-                    var jobsToRetry = new List<WriteJob>();
-                    var failedJobs = new HashSet<WriteJob>();
-                    var unknownDuplicate = false;
-                    foreach (var error in e.WriteErrors)
+                    attempts++;
+                    var (conflicts, shouldThrow) = SettleBulkWriteFailure(jobs, ex);
+                    if (shouldThrow)
                     {
-                        var job = writeJobs[error.Index];
-                        failedJobs.Add(job);
-                        var result = ClassifyWriteError(error);
-                        if (result == WriteJob.WriteResult.DuplicatedPosition)
-                        {
-                            // Failed clears the chunk, so defer it until we know we cannot retry.
-                            jobsToRetry.Add(job);
-                        }
-                        else
-                        {
-                            unknownDuplicate |= result == WriteJob.WriteResult.Failed && error.Category == ServerErrorCategory.DuplicateKey;
-                            job.Failed(result);
-                        }
-                    }
-
-                    var incomplete = e.WriteConcernError != null || e.UnprocessedRequests.Count != 0;
-                    if (!incomplete || (e.WriteConcernError == null && e.Result?.IsAcknowledged == true))
-                    {
-                        // Only an acknowledged partial batch needs an explicit list of processed positions.
-                        var processedPositions = incomplete
-                            ? new HashSet<long>(e.Result.ProcessedRequests.OfType<InsertOneModel<TChunk>>()
-                                .Select(request => request.Document.Position))
-                            : null;
-
-                        foreach (var job in writeJobs)
-                        {
-                            if (!failedJobs.Contains(job) && (processedPositions == null || processedPositions.Contains(job.Position)))
-                            {
-                                job.Succeeded();
-                            }
-                        }
-                    }
-
-                    if (incomplete || unknownDuplicate)
-                    {
-                        FailPositionConflicts(jobsToRetry);
+                        FailPositionConflicts(conflicts);
                         throw;
                     }
 
-                    writeJobs = jobsToRetry;
-                    if (writeJobs.Count == 0)
-                    {
-                        return;
-                    }
-
-                    if (retry < _options.BatchAppendMaxRetries)
-                    {
-                        try
-                        {
-                            if (_options.UseLocalSequence)
-                                await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
-
-                            await ReassignPositionsAsync(writeJobs, cancellationToken).ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            // No new insert was attempted, so the previous conflicts are still definitive.
-                            FailPositionConflicts(writeJobs);
-                            throw;
-                        }
-                    }
+                    jobs = conflicts;
                 }
+
+                if (jobs.Count == 0)
+                    return;
+
+                if (attempts < _options.BatchAppendMaxRetries)
+                    await PrepareRetryAsync(jobs, cancellationToken).ConfigureAwait(false);
             }
 
-            if (writeJobs.Count > 0)
+            if (jobs.Count > 0)
+                await HandleRetryLimitExceededAsync(jobs, attempts, cancellationToken).ConfigureAwait(false);
+        }
+
+        private (List<WriteJob> Conflicts, bool ShouldThrow) SettleBulkWriteFailure(
+            List<WriteJob> jobs, MongoBulkWriteException<TChunk> ex)
+        {
+            var conflicts = new List<WriteJob>();
+            var failedJobs = new HashSet<WriteJob>();
+            var unknownDuplicate = false;
+            foreach (var error in ex.WriteErrors)
             {
-                FailPositionConflicts(writeJobs);
-
-                // The conflict is final. Refresh only for the next batch, preserving the known outcome.
-                if (retry > 0 && _options.UseLocalSequence)
+                var job = jobs[error.Index];
+                failedJobs.Add(job);
+                var result = ClassifyWriteError(error);
+                if (result == WriteJob.WriteResult.DuplicatedPosition)
                 {
-                    try
-                    {
-                        await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
-                    {
-                        throw new BatchRetryLimitExceededException(retry, _options.BatchAppendMaxRetries, writeJobs.Count, ex);
-                    }
+                    // Failed clears the chunk, so defer it until we know we cannot retry.
+                    conflicts.Add(job);
+                    continue;
                 }
 
-                _logger.LogError($"Error During AppendBatchAsync. Reached maximum retry limit of {_options.BatchAppendMaxRetries}. Failed jobs: {writeJobs.Count}");
-                throw new BatchRetryLimitExceededException(retry, _options.BatchAppendMaxRetries, writeJobs.Count);
+                unknownDuplicate |= result == WriteJob.WriteResult.Failed && error.Category == ServerErrorCategory.DuplicateKey;
+                job.Failed(result);
             }
+
+            var allProcessed = ex.UnprocessedRequests.Count == 0;
+            if (ex.WriteConcernError != null || (!allProcessed && ex.Result?.IsAcknowledged != true))
+                return (conflicts, true);
+
+            // A partial batch can confirm only the requests the server processed.
+            var processedPositions = allProcessed
+                ? null
+                : new HashSet<long>(ex.Result.ProcessedRequests.OfType<InsertOneModel<TChunk>>()
+                    .Select(request => request.Document.Position));
+
+            foreach (var job in jobs)
+            {
+                if (!failedJobs.Contains(job) && (processedPositions == null || processedPositions.Contains(job.Position)))
+                    job.Succeeded();
+            }
+
+            return (conflicts, !allProcessed || unknownDuplicate);
+        }
+
+        private async Task PrepareRetryAsync(List<WriteJob> conflicts, CancellationToken cancellationToken)
+        {
+            try
+            {
+                if (_options.UseLocalSequence)
+                    await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
+
+                await ReassignPositionsAsync(conflicts, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // No new insert was attempted, so the previous conflicts are still definitive.
+                FailPositionConflicts(conflicts);
+                throw;
+            }
+        }
+
+        private async Task HandleRetryLimitExceededAsync(
+            List<WriteJob> conflicts, int attempts, CancellationToken cancellationToken)
+        {
+            FailPositionConflicts(conflicts);
+
+            // Refresh only for the next batch, preserving the known outcome.
+            if (attempts > 0 && _options.UseLocalSequence)
+            {
+                try
+                {
+                    await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                {
+                    throw new BatchRetryLimitExceededException(attempts, _options.BatchAppendMaxRetries, conflicts.Count, ex);
+                }
+            }
+
+            _logger.LogError($"Error During AppendBatchAsync. Reached maximum retry limit of {_options.BatchAppendMaxRetries}. Failed jobs: {conflicts.Count}");
+            throw new BatchRetryLimitExceededException(attempts, _options.BatchAppendMaxRetries, conflicts.Count);
         }
 
         private static void FailPositionConflicts(List<WriteJob> jobs)
@@ -1434,11 +1435,11 @@ If you see too many of this kind of errors, consider disabling UseLocalSequence 
             }
         }
 
-        private List<WriteJob> CreateWriteJobs(WriteJob[] queue, int insertCount, long firstId)
+        private List<WriteJob> CreateWriteJobs(WriteJob[] queue, long firstId)
         {
             // Create write jobs list and set chunks before saving
-            var writeJobs = new List<WriteJob>(insertCount);
-            for (var currentIdx = 0; currentIdx < insertCount; currentIdx++)
+            var writeJobs = new List<WriteJob>(queue.Length);
+            for (var currentIdx = 0; currentIdx < queue.Length; currentIdx++)
             {
                 var job = queue[currentIdx];
                 long id = firstId + currentIdx;

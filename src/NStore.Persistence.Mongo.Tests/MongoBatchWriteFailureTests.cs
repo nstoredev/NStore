@@ -19,6 +19,68 @@ namespace NStore.Persistence.Tests
     public class MongoBatchWriteFailureTests
     {
         [Fact]
+        public async Task Retry_maps_errors_to_the_remaining_jobs_only()
+        {
+            var store = new FailingStore(false, maxRetries: 2)
+            {
+                ErrorsForAttempt = attempt => attempt == 1
+                    ? new[] { Duplicate(1, "_id_"), Duplicate(2, "_id_") }
+                    : new[] { Duplicate(0, "partition_index") }
+            };
+            var saved = new WriteJob("first", 1, "saved", "op1");
+            var rejected = new WriteJob("second", 1, "duplicate", "op2");
+            var retried = new WriteJob("third", 1, "retried", "op3");
+
+            await store.AppendBatchAsync(new[] { saved, rejected, retried }, CancellationToken.None);
+
+            Assert.Equal(2, store.Attempts);
+            Assert.Equal(WriteJob.WriteResult.Committed, saved.Result);
+            Assert.Equal(1, saved.Position);
+            Assert.Equal(WriteJob.WriteResult.DuplicatedIndex, rejected.Result);
+            Assert.Equal(WriteJob.WriteResult.Committed, retried.Result);
+            Assert.Equal(5, retried.Position);
+            Assert.Equal("op3", retried.Chunk.OperationId);
+        }
+
+        [Fact]
+        public async Task Unknown_duplicate_stops_position_retries_without_losing_confirmed_writes()
+        {
+            var store = new FailingStore(false)
+            {
+                ErrorsForAttempt = _ => new[] { Duplicate(1, "_id_"), Duplicate(2, "external_unique") }
+            };
+            var saved = new WriteJob("first", 1, "saved", "op1");
+            var conflict = new WriteJob("second", 1, "conflict", "op2");
+            var rejected = new WriteJob("third", 1, "rejected", "op3");
+
+            var error = await Assert.ThrowsAsync<MongoBulkWriteException<MongoChunk>>(
+                () => store.AppendBatchAsync(new[] { saved, conflict, rejected }, CancellationToken.None));
+
+            Assert.Same(store.Error, error);
+            Assert.Equal(1, store.Attempts);
+            Assert.Equal(WriteJob.WriteResult.Committed, saved.Result);
+            Assert.Equal(WriteJob.WriteResult.DuplicatedPosition, conflict.Result);
+            Assert.Null(conflict.Chunk);
+            Assert.Equal(WriteJob.WriteResult.Failed, rejected.Result);
+        }
+
+        [Fact]
+        public async Task Unacknowledged_partial_batch_leaves_even_processed_jobs_unconfirmed()
+        {
+            var store = new FailingStore(false, unprocessedCount: 1) { Unacknowledged = true };
+            var processed = new WriteJob("first", 1, "processed", "op1");
+            var pending = new WriteJob("second", 1, "pending", "op2");
+
+            var error = await Assert.ThrowsAsync<MongoBulkWriteException<MongoChunk>>(
+                () => store.AppendBatchAsync(new[] { processed, pending }, CancellationToken.None));
+
+            Assert.Same(store.Error, error);
+            Assert.Equal(1, store.Attempts);
+            Assert.Equal(WriteJob.WriteResult.None, processed.Result);
+            Assert.Equal(WriteJob.WriteResult.None, pending.Result);
+        }
+
+        [Fact]
         public async Task Unknown_unique_index_settles_a_standalone_job_and_preserves_the_bulk_error()
         {
             var store = new FailingStore(false, "external_unique");
@@ -190,6 +252,7 @@ namespace NStore.Persistence.Tests
             using var cancellation = new CancellationTokenSource();
             var store = new FailingStore(false, "_id_", maxRetries: maxRetries)
             {
+                RefreshError = new TimeoutException(),
                 CancelOnRefresh = cancel ? cancellation : null
             };
             var committed = new WriteJob("first", 1, "payload", "op1");
@@ -222,11 +285,18 @@ namespace NStore.Persistence.Tests
             Assert.Same(store.RefreshError, limit.InnerException);
         }
 
+        private static BulkWriteError Duplicate(int index, string name) =>
+            CreateBulkWriteError(index, ServerErrorCategory.DuplicateKey, 11000,
+                $"E11000 duplicate key error collection: test.chunks index: {name} dup key: {{ value: 1 }}", null);
+
+        // The driver constructs these types internally from the server response.
+        [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
+        private static extern BulkWriteError CreateBulkWriteError(int index, ServerErrorCategory category, int code,
+            string message, BsonDocument details);
+
         private sealed class FailingStore : MongoPersistence
         {
             private readonly bool _writeConcernFailure;
-
-            private readonly string _duplicateIndex;
             private readonly int _unprocessedCount;
 
             public FailingStore(bool writeConcernFailure, string duplicateIndex = null, int unprocessedCount = 0, int maxRetries = 100) : base(new MongoPersistenceOptions
@@ -237,7 +307,9 @@ namespace NStore.Persistence.Tests
             })
             {
                 _writeConcernFailure = writeConcernFailure;
-                _duplicateIndex = duplicateIndex;
+                ErrorsForAttempt = _ => duplicateIndex == null
+                    ? Array.Empty<BulkWriteError>()
+                    : new[] { Duplicate(1, duplicateIndex) };
                 _unprocessedCount = unprocessedCount;
             }
 
@@ -245,13 +317,15 @@ namespace NStore.Persistence.Tests
             public int Attempts { get; private set; }
 
             public CancellationTokenSource CancelOnRefresh { get; set; }
-            public Exception RefreshError { get; } = new TimeoutException();
+            public Exception RefreshError { get; init; }
+            public Func<int, BulkWriteError[]> ErrorsForAttempt { get; init; }
+            public bool Unacknowledged { get; init; }
 
             internal override Task ReloadSequenceAsync(CancellationToken cancellationToken)
             {
                 CancelOnRefresh?.Cancel();
                 cancellationToken.ThrowIfCancellationRequested();
-                return Task.FromException(RefreshError);
+                return RefreshError == null ? Task.CompletedTask : Task.FromException(RefreshError);
             }
 
             internal override Task InsertBatchAsync(MongoChunk[] chunks, InsertManyOptions options, CancellationToken cancellationToken)
@@ -261,17 +335,17 @@ namespace NStore.Persistence.Tests
                 int processedCount = requests.Length - _unprocessedCount;
                 var processed = requests[..processedCount];
                 var unprocessed = requests[processedCount..];
-                var errors = _duplicateIndex == null ? Array.Empty<BulkWriteError>() :
-                    new[] { CreateBulkWriteError(1, ServerErrorCategory.DuplicateKey, 11000,
-                        $"E11000 duplicate key error collection: test.chunks index: {_duplicateIndex} dup key: {{ value: 1 }}", null) };
-                var result = new BulkWriteResult<MongoChunk>.Acknowledged(
-                    requestCount: chunks.Length,
-                    matchedCount: 0,
-                    deletedCount: 0,
-                    insertedCount: processed.Length - errors.Length,
-                    modifiedCount: 0,
-                    processedRequests: processed,
-                    upserts: Array.Empty<BulkWriteUpsert>());
+                var errors = ErrorsForAttempt(Attempts);
+                BulkWriteResult<MongoChunk> result = Unacknowledged
+                    ? new BulkWriteResult<MongoChunk>.Unacknowledged(chunks.Length, processed)
+                    : new BulkWriteResult<MongoChunk>.Acknowledged(
+                        requestCount: chunks.Length,
+                        matchedCount: 0,
+                        deletedCount: 0,
+                        insertedCount: processed.Length - errors.Length,
+                        modifiedCount: 0,
+                        upserts: Array.Empty<BulkWriteUpsert>(),
+                        processedRequests: processed);
                 var connection = new ConnectionId(new ServerId(new ClusterId(), new DnsEndPoint("localhost", 27017)));
                 var concern = _writeConcernFailure
                     ? CreateWriteConcernError(64, "WriteConcernFailed", "replication timed out", new BsonDocument(), Array.Empty<string>())
@@ -280,11 +354,6 @@ namespace NStore.Persistence.Tests
                     unprocessed);
                 return Task.FromException(Error);
             }
-
-            // The driver constructs these types internally from the server response.
-            [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
-            private static extern BulkWriteError CreateBulkWriteError(int index, ServerErrorCategory category, int code,
-                string message, BsonDocument details);
 
             [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
             private static extern WriteConcernError CreateWriteConcernError(int code, string codeName, string message,
