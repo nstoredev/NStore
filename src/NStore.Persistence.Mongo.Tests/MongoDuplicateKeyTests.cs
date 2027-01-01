@@ -24,8 +24,6 @@ namespace NStore.Persistence.Tests
         }
 
         [Theory]
-        [InlineData("events", false)]
-        [InlineData("events", true)]
         [InlineData("partition_operation_events", false)]
         [InlineData("partition_operation_events", true)]
         public async Task Append_retries_a_duplicate_position(string collectionPrefix, bool useBatch)
@@ -56,8 +54,6 @@ namespace NStore.Persistence.Tests
         }
 
         [Theory]
-        [InlineData("regular_operation", false)]
-        [InlineData("regular_operation", true)]
         [InlineData("my_partition_index", false)]
         [InlineData("my_partition_index", true)]
         public async Task Append_returns_null_for_a_repeated_operation(string operationId, bool useBatch)

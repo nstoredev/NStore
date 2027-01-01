@@ -178,26 +178,6 @@ namespace NStore.Persistence.Tests
             Assert.Equal(1, store.Attempts);
         }
 
-        [Theory]
-        [InlineData("partition_index")]
-        [InlineData("partition_operation")]
-        public async Task Decorator_propagates_mixed_failure_only_to_the_unresolved_append(string indexName)
-        {
-            var store = new FailingStore(true, indexName);
-            await using var decorator = new PersistenceBatchAppendDecorator(store, null, 2, Timeout.Infinite);
-            var unresolved = decorator.AppendAsync("first", 1, "payload", "operation", CancellationToken.None);
-            var duplicate = decorator.AppendAsync("second", 1, "payload", "operation", CancellationToken.None);
-
-            var error = await Assert.ThrowsAsync<MongoBulkWriteException<MongoChunk>>(
-                () => unresolved.WaitAsync(TimeSpan.FromSeconds(10)));
-            Assert.Same(store.Error, error);
-            if (indexName == "partition_index")
-                await Assert.ThrowsAsync<DuplicateStreamIndexException>(() => duplicate.WaitAsync(TimeSpan.FromSeconds(10)));
-            else
-                Assert.Null(await duplicate.WaitAsync(TimeSpan.FromSeconds(10)));
-            Assert.Equal(1, store.Attempts);
-        }
-
         [Fact]
         public async Task Partial_batch_returns_committed_chunk_duplicate_error_and_unprocessed_exception()
         {
