@@ -1588,29 +1588,30 @@ namespace NStore.Persistence.Tests
         [Fact]
         public async Task ranged_read_awaits_first_callback_and_stops_before_another_partition()
         {
-            // Each partition contributes one eligible chunk, in either delivery order.
-            var requests = new[] { new PartitionReadRequest("mbpra", 1, 1), new PartitionReadRequest("mbprb", 1, 1) };
-            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Both eligible chunks have a partition index different from their global position.
+            var requests = new[] { new PartitionReadRequest("mbpra", 2, 2), new PartitionReadRequest("mbprb", 1, 1) };
+            var entered = new TaskCompletionSource<IChunk>(TaskCreationOptions.RunContinuationsAsynchronously);
             var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var delivered = 0;
-            var stopped = 0;
+            var stops = new List<long>();
             var completed = 0;
-            var subscription = new LambdaSubscription(_ =>
+            var subscription = new LambdaSubscription(chunk =>
             {
                 Interlocked.Increment(ref delivered);
-                entered.TrySetResult(true);
+                entered.TrySetResult(chunk);
                 return decision.Task;
             })
             {
-                OnStop = _ => { Interlocked.Increment(ref stopped); return Task.CompletedTask; },
+                OnStop = index => { stops.Add(index); return Task.CompletedTask; },
                 OnComplete = _ => { Interlocked.Increment(ref completed); return Task.CompletedTask; }
             };
 
             var timeout = TimeSpan.FromSeconds(10);
             var read = Store.ReadForwardMultiplePartitionsWithRangesAsync(requests, subscription, CancellationToken.None);
+            IChunk first;
             try
             {
-                await entered.Task.WaitAsync(timeout);
+                first = await entered.Task.WaitAsync(timeout);
                 Assert.False(read.IsCompleted);
                 Assert.Equal(1, Volatile.Read(ref delivered));
             }
@@ -1621,7 +1622,8 @@ namespace NStore.Persistence.Tests
             }
 
             Assert.Null(subscription.LastError);
-            Assert.Equal(1, stopped);
+            Assert.NotEqual(first.Position, first.Index);
+            Assert.Equal(first.Index, Assert.Single(stops));
             Assert.Equal(0, completed);
             Assert.Equal(1, Volatile.Read(ref delivered));
         }
