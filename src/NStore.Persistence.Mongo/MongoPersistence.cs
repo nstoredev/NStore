@@ -1300,7 +1300,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
         {
             var conflicts = new List<WriteJob>();
             var failedJobs = new HashSet<WriteJob>();
-            var unknownDuplicate = false;
+            var hasUnhandledError = false;
             foreach (var error in ex.WriteErrors)
             {
                 var job = jobs[error.Index];
@@ -1313,7 +1313,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                     continue;
                 }
 
-                unknownDuplicate |= result == WriteJob.WriteResult.Failed && error.Category == ServerErrorCategory.DuplicateKey;
+                hasUnhandledError |= result == WriteJob.WriteResult.Failed;
                 job.Failed(result);
             }
 
@@ -1333,7 +1333,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                     job.Succeeded();
             }
 
-            return (conflicts, !allProcessed || unknownDuplicate);
+            return (conflicts, !allProcessed || hasUnhandledError);
         }
 
         private async Task PrepareRetryAsync(List<WriteJob> conflicts, CancellationToken cancellationToken)

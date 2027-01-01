@@ -112,10 +112,16 @@ namespace NStore.Persistence.Tests
             Assert.Equal(WriteJob.WriteResult.DuplicatedOperation, duplicate.Result);
         }
 
-        [Fact]
-        public async Task Unknown_unique_index_propagates_the_driver_error_without_losing_confirmed_writes()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task Unhandled_write_error_reaches_the_rejected_append_without_losing_confirmed_writes(
+            bool unknownDuplicate)
         {
-            var store = new FailingStore(false, "partition_operation_backup");
+            var rejection = unknownDuplicate
+                ? Duplicate(1, "partition_operation_backup")
+                : CreateBulkWriteError(1, ServerErrorCategory.Uncategorized, 121, "Document failed validation", null);
+            var store = new FailingStore(false) { ErrorsForAttempt = _ => new[] { rejection } };
             await using var decorator = new PersistenceBatchAppendDecorator(store, null, 2, Timeout.Infinite);
             var first = decorator.AppendAsync("first", 1, "saved", "op1", CancellationToken.None);
             var rejected = decorator.AppendAsync("second", 1, "rejected", "op2", CancellationToken.None);
