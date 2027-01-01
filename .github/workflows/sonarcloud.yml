@@ -10,6 +10,10 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   pull-requests: read
@@ -26,6 +30,13 @@ jobs:
         with:
           fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
           persist-credentials: false
+
+      - name: Select tests
+        id: selection
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: ./scripts/Select-CiTests.ps1
 
       - name: Run GitVersion Tool
         shell: pwsh
@@ -77,17 +88,27 @@ jobs:
           restore-keys: ${{ runner.os }}-sonar-scanner
 
       - name: Start test databases
+        env:
+          DATABASES: ${{ steps.selection.outputs.databases }}
         id: databases
-        run: docker compose -f docker-compose.tests.yml -f docker/compose.ci.yml up -d --wait mongo mssql
+        if: steps.selection.outputs.databases != ''
+        run: |
+          read -ra services <<< "$DATABASES"
+          docker compose -f docker-compose.tests.yml -f docker/compose.ci.yml up -d --wait "${services[@]}"
 
       - name: Show test database logs
+        env:
+          DATABASES: ${{ steps.selection.outputs.databases }}
         if: always() && (steps.databases.outcome == 'success' || steps.databases.outcome == 'failure')
-        run: docker compose -f docker-compose.tests.yml -f docker/compose.ci.yml logs mongo mssql
+        run: |
+          read -ra services <<< "$DATABASES"
+          docker compose -f docker-compose.tests.yml -f docker/compose.ci.yml logs "${services[@]}"
 
       - name: Build and analyze
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }} 
+          TEST_SELECTION: ${{ steps.selection.outputs.projects }}
           NSTORE_MONGODB: mongodb://127.0.0.1:37017/nstore
           NSTORE_MSSQL: Server=127.0.0.1,1433;user id=sa;password=NStore_Test_Passw0rd!;Encrypt=False;TrustServerCertificate=True;
         shell: pwsh
@@ -107,6 +128,6 @@ jobs:
             throw "dotnet-sonarscanner begin failed with exit code $LASTEXITCODE" 
           }
 
-          ./newbuild.ps1 -nugetPublish $false --$nugetApiKey "NOKEY"
+          ./newbuild.ps1 -testSelection $env:TEST_SELECTION -nugetPublish $false
           
           dotnet tool run dotnet-sonarscanner end /d:sonar.token="$env:SONAR_TOKEN"
