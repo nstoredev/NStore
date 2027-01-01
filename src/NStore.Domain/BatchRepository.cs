@@ -343,6 +343,7 @@ namespace NStore.Domain
             }
 
             GetEventSourcedAggregateOrThrow(aggregate).Persisted((Changeset)job.Payload);
+            _trackingAggregates[aggregate.Id] = aggregate;
             return true;
         }
 
@@ -369,20 +370,12 @@ namespace NStore.Domain
                 if (result.EarlyResult != null)
                 {
                     listOfAggregateSaveResult.Add(result.EarlyResult);
-                    if (!result.EarlyResult.Succeeded)
-                        continue;
-                }
-                else
-                {
-                    writeJobs.Add(result.Job);
+                    continue;
                 }
 
+                writeJobs.Add(result.Job);
                 aggregateByPartitionId[aggregate.Id] = aggregate;
             }
-
-            // Track new instances only after the entire batch has been prepared successfully.
-            foreach (var entry in aggregateByPartitionId)
-                _trackingAggregates[entry.Key] = entry.Value;
         }
 
         /// <summary>

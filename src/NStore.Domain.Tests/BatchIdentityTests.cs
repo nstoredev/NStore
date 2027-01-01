@@ -37,6 +37,23 @@ namespace NStore.Domain.Tests
         }
 
         [Fact]
+        public async Task Unchanged_new_instance_does_not_hide_a_persisted_aggregate()
+        {
+            var stored = Ticket.CreateNew("Ticket_1");
+            stored.Sale();
+            var saved = await CreateBatchRepository().SaveManyAsync(new[] { stored }, "sale");
+            Assert.True(saved.Success);
+
+            var empty = Ticket.CreateNew(stored.Id);
+            var result = await BatchRepository.SaveManyAsync(new[] { empty }, "noop");
+
+            Assert.Equal(AggregateSaveOutcome.Unchanged, Assert.Single(result.Results).Outcome);
+            var loaded = await BatchRepository.GetManyByIdAsync<Ticket>(new[] { stored.Id });
+            Assert.Equal(1L, loaded[stored.Id].Version);
+            Assert.True(loaded[stored.Id].ExposedStateForTest.HasBeenSold);
+        }
+
+        [Fact]
         public async Task SaveManyAsync_rejects_another_instance_of_an_already_tracked_aggregate()
         {
             var ids = new[] { "Counter_1" };

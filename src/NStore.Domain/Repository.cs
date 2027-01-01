@@ -187,25 +187,23 @@ namespace NStore.Domain
                 }
 
                 headers?.Invoke(changeSet);
+
+                var chunk = await stream.AppendAsync(changeSet, operationId, cancellationToken).ConfigureAwait(false);
+                if (chunk == null)
+                {
+                    // A duplicate operation can leave the local state out of sync with the stream.
+                    ClearInternal();
+                    return;
+                }
+
+                persister.Persisted(changeSet);
                 if (!tracked)
                     _trackingAggregates.Add(aggregate.Id, aggregate);
 
-                var chunk = await stream.AppendAsync(changeSet, operationId, cancellationToken).ConfigureAwait(false);
-                //remember to check if the chunk was really persisted or skipped because of operationId idempotency.
-                if (chunk != null)
+                if (_snapshots != null && aggregate is ISnapshottable snapshottable)
                 {
-                    persister.Persisted(changeSet);
-
-                    if (_snapshots != null && aggregate is ISnapshottable snapshottable)
-                    {
-                        //we need to await, it's responsibility of the snapshot provider to clone & store state (sync or async)
-                        await _snapshots.AddAsync(aggregate.Id, snapshottable.GetSnapshot(), cancellationToken)
-                            .ConfigureAwait(false);
-                    }
-                }
-                else
-                {
-                    ClearInternal();
+                    await _snapshots.AddAsync(aggregate.Id, snapshottable.GetSnapshot(), cancellationToken)
+                        .ConfigureAwait(false);
                 }
             }
         }

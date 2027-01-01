@@ -40,6 +40,88 @@ namespace NStore.Domain.Tests
         }
     }
 
+    public class NewAggregateTrackingTests : BaseRepositoryTest
+    {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Timeout_allows_retry_with_a_new_instance(bool committedBeforeTimeout)
+        {
+            using var persistence = new TimeoutOnFirstAppend(committedBeforeTimeout);
+            _persistence = persistence;
+            var first = Ticket.CreateNew("Ticket_1");
+            first.Sale();
+
+            await Assert.ThrowsAsync<TimeoutException>(() => Repository.SaveAsync(first, "sale"));
+            Assert.Equal(committedBeforeTimeout, Persistence.ReadByOperationId(first.Id, "sale") != null);
+
+            var replacement = Ticket.CreateNew(first.Id);
+            replacement.Sale();
+            await Repository.SaveAsync(replacement, "sale");
+
+            Assert.Single(Persistence.ReadForward(first.Id, 0, long.MaxValue, int.MaxValue));
+            var loaded = await Repository.GetByIdAsync<Ticket>(first.Id);
+            Assert.Equal(1L, loaded.Version);
+            Assert.True(loaded.ExposedStateForTest.HasBeenSold);
+        }
+
+        [Fact]
+        public async Task Timeout_before_commit_does_not_expose_unsaved_changes_on_read()
+        {
+            using var persistence = new TimeoutOnFirstAppend(false);
+            _persistence = persistence;
+            var ticket = Ticket.CreateNew("Ticket_1");
+            ticket.Sale();
+
+            await Assert.ThrowsAsync<TimeoutException>(() => Repository.SaveAsync(ticket, "sale"));
+
+            var loaded = await Repository.GetByIdAsync<Ticket>(ticket.Id);
+            Assert.NotSame(ticket, loaded);
+            Assert.False(loaded.ExposedStateForTest.HasBeenSold);
+            Assert.False(loaded.IsDirty);
+        }
+
+        [Fact]
+        public async Task Conflicting_creation_reloads_the_committed_aggregate()
+        {
+            var winner = Ticket.CreateNew("Ticket_1");
+            winner.Sale();
+            await CreateRepository().SaveAsync(winner, "sale");
+
+            var rejected = Ticket.CreateNew(winner.Id);
+            rejected.DoSomething();
+            await Assert.ThrowsAsync<ConcurrencyException>(() => Repository.SaveAsync(rejected, "other"));
+
+            var loaded = await Repository.GetByIdAsync<Ticket>(winner.Id);
+            Assert.Equal(1L, loaded.Version);
+            Assert.True(loaded.ExposedStateForTest.HasBeenSold);
+        }
+
+        private sealed class TimeoutOnFirstAppend : InMemoryPersistence, IPersistence
+        {
+            private readonly bool _commitBeforeTimeout;
+            private bool _first = true;
+
+            public TimeoutOnFirstAppend(bool commitBeforeTimeout) : base(new InMemoryPersistenceOptions())
+            {
+                _commitBeforeTimeout = commitBeforeTimeout;
+            }
+
+            async Task<IChunk> IPartitionPersistence.AppendAsync(
+                string partitionId, long index, object payload, string operationId, CancellationToken cancellationToken)
+            {
+                if (!_first)
+                    return await base.AppendAsync(partitionId, index, payload, operationId, cancellationToken);
+
+                _first = false;
+                if (_commitBeforeTimeout)
+                    await base.AppendAsync(partitionId, index, payload, operationId, cancellationToken);
+
+                throw new TimeoutException();
+            }
+        }
+    }
+
     public class with_empty_store : BaseRepositoryTest
     {
         [Fact]
