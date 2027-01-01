@@ -655,6 +655,11 @@ namespace NStore.Core.InMemory
 
                 var chunkIndexInGlobalArray = position - 1;
                 var previousChunk = _chunks[chunkIndexInGlobalArray];
+                if (previousChunk == null)
+                {
+                    throw new InvalidOperationException("Chunk not found");
+                }
+
                 if (previousChunk.Position != position)
                 {
                     throw new Exception("Internal error. InMemory Persistence Corruption");

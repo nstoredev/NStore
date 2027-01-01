@@ -137,6 +137,23 @@ namespace NStore.Core.Tests.InMemory
             Assert.NotNull(await appendTask.WaitAsync(TestTimeout));
         }
 
+        [Fact]
+        public async Task ReplaceOneAsync_WhenDuplicateAppendLeavesAGap_RejectsMissingChunk()
+        {
+            using var persistence = new InMemoryPersistence();
+            await persistence.AppendAsync("p1", 1, "v1", "op1", CancellationToken.None);
+            // The duplicate reserves a global position but stores no chunk.
+            Assert.Null(await persistence.AppendAsync("p1", 1, "v1", "op1", CancellationToken.None));
+            var next = await persistence.AppendAsync("p1", 2, "v2", "op2", CancellationToken.None);
+            Assert.Equal(3, next.Position);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                persistence.ReplaceOneAsync(2, "p2", 1, "replacement", "op3", CancellationToken.None));
+
+            Assert.Null(await persistence.ReadOneAsync(2, CancellationToken.None));
+            Assert.Null(persistence.ReadByOperationId("p2", "op3"));
+        }
+
         [Theory]
         [InlineData(0)]
         [InlineData(-1)]
