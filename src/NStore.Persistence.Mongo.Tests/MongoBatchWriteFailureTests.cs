@@ -18,6 +18,53 @@ namespace NStore.Persistence.Tests
 {
     public class MongoBatchWriteFailureTests
     {
+        [Fact]
+        public async Task Unknown_unique_index_settles_a_standalone_job_and_preserves_the_bulk_error()
+        {
+            var store = new FailingStore(false, "external_unique");
+            var first = new AsyncWriteJob("first", 1, "saved", "op1");
+            var rejected = new AsyncWriteJob("second", 1, "rejected", "op2");
+
+            var error = await Assert.ThrowsAsync<MongoBulkWriteException<MongoChunk>>(
+                () => store.AppendBatchAsync(new[] { first, rejected }, CancellationToken.None));
+
+            Assert.Same(store.Error, error);
+            Assert.Equal(1, (await first.Task.WaitAsync(TimeSpan.FromSeconds(10))).Position);
+            Assert.Equal(WriteJob.WriteResult.Failed, rejected.Result);
+            Assert.Null(rejected.Chunk);
+            Assert.Equal(0, rejected.Position);
+            Assert.True(rejected.Task.IsFaulted);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => rejected.Task);
+        }
+
+        [Fact]
+        public async Task Collation_metadata_is_not_part_of_the_index_name()
+        {
+            var store = new FailingStore(false, "partition_operation collation: { locale: \"en\", strength: 2 }");
+            var first = new WriteJob("first", 1, "saved", "op1");
+            var duplicate = new WriteJob("second", 1, "duplicate", "op2");
+
+            await store.AppendBatchAsync(new[] { first, duplicate }, CancellationToken.None);
+
+            Assert.Equal(WriteJob.WriteResult.Committed, first.Result);
+            Assert.Equal(WriteJob.WriteResult.DuplicatedOperation, duplicate.Result);
+        }
+
+        [Fact]
+        public async Task Unknown_unique_index_propagates_the_driver_error_without_losing_confirmed_writes()
+        {
+            var store = new FailingStore(false, "partition_operation_backup");
+            await using var decorator = new PersistenceBatchAppendDecorator(store, null, 2, Timeout.Infinite);
+            var first = decorator.AppendAsync("first", 1, "saved", "op1", CancellationToken.None);
+            var rejected = decorator.AppendAsync("second", 1, "rejected", "op2", CancellationToken.None);
+
+            var timeout = TimeSpan.FromSeconds(10);
+            Assert.Equal(1, (await first.WaitAsync(timeout)).Position);
+            var error = await Assert.ThrowsAsync<MongoBulkWriteException<MongoChunk>>(() => rejected.WaitAsync(timeout));
+            Assert.Same(store.Error, error);
+            Assert.Equal(1, store.Attempts);
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]
@@ -215,7 +262,8 @@ namespace NStore.Persistence.Tests
                 var processed = requests[..processedCount];
                 var unprocessed = requests[processedCount..];
                 var errors = _duplicateIndex == null ? Array.Empty<BulkWriteError>() :
-                    new[] { CreateBulkWriteError(1, ServerErrorCategory.DuplicateKey, 11000, "duplicate key on " + _duplicateIndex, null) };
+                    new[] { CreateBulkWriteError(1, ServerErrorCategory.DuplicateKey, 11000,
+                        $"E11000 duplicate key error collection: test.chunks index: {_duplicateIndex} dup key: {{ value: 1 }}", null) };
                 var result = new BulkWriteResult<MongoChunk>.Acknowledged(
                     requestCount: chunks.Length,
                     matchedCount: 0,

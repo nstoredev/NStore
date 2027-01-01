@@ -63,6 +63,9 @@ namespace NStore.Tpl
                         _completionSource.TrySetResult(null);
                     }
                     break;
+                case WriteResult.Failed when _batchOwnsCompletion:
+                    // The decorator can propagate the provider exception once the batch returns.
+                    break;
                 case WriteResult.DuplicatedOperation:
                     _completionSource.TrySetResult(null);
                     break;

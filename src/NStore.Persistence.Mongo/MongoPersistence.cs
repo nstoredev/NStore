@@ -5,9 +5,6 @@ using NStore.Core.Persistence;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-#if NET8_0_OR_GREATER
-using System.Collections.Frozen;
-#endif
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -53,10 +50,6 @@ namespace NStore.Persistence.Mongo
         /// Index on partitionId+operationId, for idempotency on operations
         /// </summary>
         private const string PartitionOperationIdx = "partition_operation";
-
-#if NET8_0_OR_GREATER
-        private static readonly FrozenSet<string> IndexNames = FrozenSet.ToFrozenSet(new[] { PartitionIndexIdx, PartitionOperationIdx, "_id_" });
-#endif
 
         public bool SupportsFillers => true;
 
@@ -848,38 +841,17 @@ namespace NStore.Persistence.Mongo
             }
             catch (MongoWriteException ex)
             {
-                //Need to understand what kind of exception we had, some of them could lead to a retry
-                if (ex.WriteError.Category == ServerErrorCategory.DuplicateKey)
+                switch (ClassifyWriteError(ex.WriteError))
                 {
-                    //Index violation, we do have a chunk that broke an unique index, we need to know if this is 
-                    //at partitionId level (concurrency) or at position level (UseLocalSequence == false and multiple process/appdomain are appending to the stream).
-#if NET8_0_OR_GREATER
-                    var messageSpan = ex.Message.AsSpan();
-                    if (messageSpan.Contains(PartitionIndexIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                    if (ex.Message.Contains(PartitionIndexIdx))
-#endif
-                    {
-                        _logger.LogInformation($"DuplicateStreamIndexException: {ex.Message}.\n{ex.ToString()}");
+                    case WriteJob.WriteResult.DuplicatedIndex:
+                        _logger.LogInformation($"DuplicateStreamIndexException: {ex.Message}.\n{ex}");
                         throw new DuplicateStreamIndexException(chunk.PartitionId, chunk.Index);
-                    }
-
-#if NET8_0_OR_GREATER
-                    if (messageSpan.Contains(PartitionOperationIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                    if (ex.Message.Contains(PartitionOperationIdx))
-#endif
-                    {
-                        if (cancellationToken.IsCancellationRequested)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                        }
-
+                    case WriteJob.WriteResult.DuplicatedOperation:
+                        cancellationToken.ThrowIfCancellationRequested();
                         return null;
-                    }
+                    default:
+                        throw;
                 }
-
-                throw;
             }
         }
 
@@ -1002,57 +974,20 @@ namespace NStore.Persistence.Mongo
                         throw;
                     }
 
-                    //Need to understand what kind of exception we had, some of them could lead to a retry
-                    if (ex.WriteError.Category == ServerErrorCategory.DuplicateKey)
+                    switch (ClassifyWriteError(ex.WriteError))
                     {
-                        //Index violation, we do have a chunk that broke an unique index, we need to know if this is 
-                        //at partitionId level (concurrency) or at position level (UseLocalSequence == false and multiple process/appdomain are appending to the stream).
-#if NET8_0_OR_GREATER
-                        var messageSpan = ex.Message.AsSpan();
-                        if (messageSpan.Contains(PartitionIndexIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                        if (ex.Message.Contains(PartitionIndexIdx))
-#endif
-                        {
-                            // in this situation we have a concurrency exception, to avoid leaving a hole in the position sequence
-                            // we persist an empty chunk at this position
+                        case WriteJob.WriteResult.DuplicatedIndex:
                             await PersistAsEmptyAsync(chunk, cancellationToken).ConfigureAwait(false);
-                            _logger.LogInformation(
-                                $"DuplicateStreamIndexException: {ex.Message}.\n{ex.ToString()}");
+                            _logger.LogInformation($"DuplicateStreamIndexException: {ex.Message}.\n{ex}");
                             throw new DuplicateStreamIndexException(chunk.PartitionId, chunk.Index);
-                        }
 
-#if NET8_0_OR_GREATER
-                        if (messageSpan.Contains(PartitionOperationIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                        if (ex.Message.Contains(PartitionOperationIdx))
-#endif
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                            }
-
-                            //since we should ignore the chunk (already exist a chunk with that operation Id, we fill with a blank).
+                        case WriteJob.WriteResult.DuplicatedOperation:
+                            cancellationToken.ThrowIfCancellationRequested();
                             await PersistAsEmptyAsync(chunk, cancellationToken).ConfigureAwait(false);
                             return null;
-                        }
 
-#if NET8_0_OR_GREATER
-                        if (messageSpan.Contains("_id_".AsSpan(), StringComparison.Ordinal))
-#else
-                        if (ex.Message.Contains("_id_"))
-#endif
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                            }
-
-                            // some other process steals the Position, we need to warn the user,
-                            // because too many of this error could suggest to enable UseLocalSequence
-                            // but we can retry because this is not an error at application level
-                            // it is only that mongodb have no way to generate a sqlserver identity like field
+                        case WriteJob.WriteResult.DuplicatedPosition:
+                            cancellationToken.ThrowIfCancellationRequested();
                             _logger.LogWarning(
                                 $@"Error writing chunk #{chunk.Position} - Some other process already wrote position {chunk.Position}. 
 Operation will be retried. 
@@ -1062,11 +997,11 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                             await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
                             chunk.RewritePosition(await GetNextId(1, cancellationToken).ConfigureAwait(false));
                             continue;
-                        }
-                    }
 
-                    _logger.LogError($"Error During InternalPersistAsync: {ex.Message}.\n{ex}");
-                    throw;
+                        default:
+                            _logger.LogError($"Error During InternalPersistAsync: {ex.Message}.\n{ex}");
+                            throw;
+                    }
                 }
             }
         }
@@ -1350,11 +1285,12 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                     retry++;
                     var jobsToRetry = new List<WriteJob>();
                     var failedJobs = new HashSet<WriteJob>();
+                    var unknownDuplicate = false;
                     foreach (var error in e.WriteErrors)
                     {
                         var job = writeJobs[error.Index];
                         failedJobs.Add(job);
-                        var result = ClassifyBatchError(error);
+                        var result = ClassifyWriteError(error);
                         if (result == WriteJob.WriteResult.DuplicatedPosition)
                         {
                             // Failed clears the chunk, so defer it until we know we cannot retry.
@@ -1362,6 +1298,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                         }
                         else
                         {
+                            unknownDuplicate |= result == WriteJob.WriteResult.Failed && error.Category == ServerErrorCategory.DuplicateKey;
                             job.Failed(result);
                         }
                     }
@@ -1384,7 +1321,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                         }
                     }
 
-                    if (incomplete)
+                    if (incomplete || unknownDuplicate)
                     {
                         FailPositionConflicts(jobsToRetry);
                         throw;
@@ -1443,20 +1380,34 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                 job.Failed(WriteJob.WriteResult.DuplicatedPosition);
         }
 
-        private static WriteJob.WriteResult ClassifyBatchError(BulkWriteError error)
+        private WriteJob.WriteResult ClassifyWriteError(WriteError error)
         {
-            if (error.Category != ServerErrorCategory.DuplicateKey)
+            if (error?.Category != ServerErrorCategory.DuplicateKey)
                 return WriteJob.WriteResult.Failed;
 
-            if (error.Message.Contains(PartitionIndexIdx))
-                return WriteJob.WriteResult.DuplicatedIndex;
+            // The driver can omit keyPattern. Collection names and duplicate values can contain index names.
+            var marker = $" collection: {_partitionsDb.DatabaseNamespace.DatabaseName}.{_options.PartitionsCollectionName} index: ";
+            var start = error.Message.IndexOf(marker, StringComparison.Ordinal);
+            if (start < 0)
+                return WriteJob.WriteResult.Failed;
 
-            if (error.Message.Contains(PartitionOperationIdx))
-                return WriteJob.WriteResult.DuplicatedOperation;
+            start += marker.Length;
+            var end = error.Message.IndexOf(" dup key:", start, StringComparison.Ordinal);
+            if (end < 0)
+                return WriteJob.WriteResult.Failed;
 
-            return error.Message.Contains("_id_")
-                ? WriteJob.WriteResult.DuplicatedPosition
-                : WriteJob.WriteResult.Failed;
+            // Non-simple indexes include their collation between the index name and the duplicate key.
+            var collation = error.Message.IndexOf(" collation: {", start, end - start, StringComparison.Ordinal);
+            if (collation >= 0)
+                end = collation;
+
+            return error.Message.Substring(start, end - start) switch
+            {
+                PartitionIndexIdx => WriteJob.WriteResult.DuplicatedIndex,
+                PartitionOperationIdx => WriteJob.WriteResult.DuplicatedOperation,
+                "_id_" => WriteJob.WriteResult.DuplicatedPosition,
+                _ => WriteJob.WriteResult.Failed
+            };
         }
 
         internal virtual Task InsertBatchAsync(TChunk[] chunks, InsertManyOptions options, CancellationToken cancellationToken)
