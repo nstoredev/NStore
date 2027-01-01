@@ -15,9 +15,9 @@ $runningDirectory = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition
 
 $nugetTempDir = "$runningDirectory/artifacts/NuGet"
 
-if (Test-Path $nugetTempDir) {
+if (Test-Path -LiteralPath $nugetTempDir -ErrorAction Stop) {
     Write-host "Cleaning temporary nuget path $nugetTempDir"
-    Remove-Item $nugetTempDir -Recurse -Force
+    Remove-Item -LiteralPath $nugetTempDir -Recurse -Force -ErrorAction Stop
 }
 
 dotnet tool restore
@@ -98,18 +98,37 @@ dotnet build "$runningDirectory/src/NStore.sln" --configuration release /p:Assem
 Assert-LastExecution -message "Error in building in release configuration" -haltExecution $true
 
 Write-Host "\n\n*******************PUBLISHING SOLUTION*******************"
-dotnet pack "$runningDirectory/src/NStore.Core/NStore.Core.csproj" --configuration release -o "$runningDirectory/artifacts/NuGet" /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer /p:FileVersion=$assemblyFileVer /p:InformationalVersion=$assemblyInformationalVersion
-dotnet pack "$runningDirectory/src/NStore.Domain/NStore.Domain.csproj" --configuration release -o "$runningDirectory/artifacts/NuGet" /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer /p:FileVersion=$assemblyFileVer /p:InformationalVersion=$assemblyInformationalVersion
-dotnet pack "$runningDirectory/src/NStore.Tpl/NStore.Tpl.csproj" --configuration release -o "$runningDirectory/artifacts/NuGet" /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer /p:FileVersion=$assemblyFileVer /p:InformationalVersion=$assemblyInformationalVersion
-dotnet pack "$runningDirectory/src/NStore.BaseSqlPersistence/NStore.BaseSqlPersistence.csproj" --configuration release -o "$runningDirectory/artifacts/NuGet" /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer /p:FileVersion=$assemblyFileVer /p:InformationalVersion=$assemblyInformationalVersion
-dotnet pack "$runningDirectory/src/NStore.Persistence.Mongo/NStore.Persistence.Mongo.csproj" --configuration release -o "$runningDirectory/artifacts/NuGet" /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer /p:FileVersion=$assemblyFileVer /p:InformationalVersion=$assemblyInformationalVersion
-dotnet pack "$runningDirectory/src/NStore.Persistence.MsSql/NStore.Persistence.MsSql.csproj" --configuration release -o "$runningDirectory/artifacts/NuGet" /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer /p:FileVersion=$assemblyFileVer /p:InformationalVersion=$assemblyInformationalVersion
-dotnet pack "$runningDirectory/src/NStore.Persistence.Sqlite/NStore.Persistence.Sqlite.csproj" --configuration release -o "$runningDirectory/artifacts/NuGet" /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer /p:FileVersion=$assemblyFileVer /p:InformationalVersion=$assemblyInformationalVersion
+$projects = @(
+    'NStore.Core'
+    'NStore.Domain'
+    'NStore.Tpl'
+    'NStore.BaseSqlPersistence'
+    'NStore.Persistence.Mongo'
+    'NStore.Persistence.MsSql'
+    'NStore.Persistence.Sqlite'
+)
 
-Assert-LastExecution -message "Error in creating nuget packages.." -haltExecution $true
+foreach ($project in $projects) {
+    dotnet pack "$runningDirectory/src/$project/$project.csproj" --configuration release -o "$nugetTempDir" `
+        /p:PackageVersion=$nugetPackageVersion /p:AssemblyVersion=$assemblyVer `
+        /p:FileVersion=$assemblyFileVersion /p:InformationalVersion=$assemblyInformationalVersion
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet pack failed for $project (exit code $LASTEXITCODE)."
+    }
+}
+
+$expectedFiles = foreach ($project in $projects) {
+    "$project.$nugetPackageVersion.nupkg"
+    "$project.$nugetPackageVersion.snupkg"
+}
+$actualFiles = @(Get-ChildItem -LiteralPath $nugetTempDir -File -Force -ErrorAction Stop | Select-Object -ExpandProperty Name)
+$difference = Compare-Object $expectedFiles $actualFiles -CaseSensitive
+if ($difference) {
+    throw "Missing or unexpected NuGet files: $($difference.InputObject -join ', ')"
+}
 
 if ($true -eq $nugetPublish) {
     Write-Host "\n\n*******************PUBLISHING NUGET PACKAGE*******************"
-    dotnet nuget push .\artifacts\NuGet\** --source https://api.nuget.org/v3/index.json --api-key $nugetApiKey --skip-duplicate
+    dotnet nuget push "$nugetTempDir/*" --source https://api.nuget.org/v3/index.json --api-key $nugetApiKey --skip-duplicate
     Assert-LastExecution -message "Error pushing nuget packages to nuget.org." -haltExecution $true
 }
