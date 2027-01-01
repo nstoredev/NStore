@@ -5,9 +5,6 @@ using NStore.Core.Persistence;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-#if NET8_0_OR_GREATER
-using System.Collections.Frozen;
-#endif
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -53,10 +50,6 @@ namespace NStore.Persistence.Mongo
         /// Index on partitionId+operationId, for idempotency on operations
         /// </summary>
         private const string PartitionOperationIdx = "partition_operation";
-
-#if NET8_0_OR_GREATER
-        private static readonly FrozenSet<string> IndexNames = FrozenSet.ToFrozenSet(new[] { PartitionIndexIdx, PartitionOperationIdx, "_id_" });
-#endif
 
         public bool SupportsFillers => true;
 
@@ -848,38 +841,17 @@ namespace NStore.Persistence.Mongo
             }
             catch (MongoWriteException ex)
             {
-                //Need to understand what kind of exception we had, some of them could lead to a retry
-                if (ex.WriteError.Category == ServerErrorCategory.DuplicateKey)
+                switch (ClassifyWriteError(ex.WriteError))
                 {
-                    //Index violation, we do have a chunk that broke an unique index, we need to know if this is 
-                    //at partitionId level (concurrency) or at position level (UseLocalSequence == false and multiple process/appdomain are appending to the stream).
-#if NET8_0_OR_GREATER
-                    var messageSpan = ex.Message.AsSpan();
-                    if (messageSpan.Contains(PartitionIndexIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                    if (ex.Message.Contains(PartitionIndexIdx))
-#endif
-                    {
-                        _logger.LogInformation($"DuplicateStreamIndexException: {ex.Message}.\n{ex.ToString()}");
+                    case WriteJob.WriteResult.DuplicatedIndex:
+                        _logger.LogInformation($"DuplicateStreamIndexException: {ex.Message}.\n{ex}");
                         throw new DuplicateStreamIndexException(chunk.PartitionId, chunk.Index);
-                    }
-
-#if NET8_0_OR_GREATER
-                    if (messageSpan.Contains(PartitionOperationIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                    if (ex.Message.Contains(PartitionOperationIdx))
-#endif
-                    {
-                        if (cancellationToken.IsCancellationRequested)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                        }
-
+                    case WriteJob.WriteResult.DuplicatedOperation:
+                        cancellationToken.ThrowIfCancellationRequested();
                         return null;
-                    }
+                    default:
+                        throw;
                 }
-
-                throw;
             }
         }
 
@@ -1002,57 +974,20 @@ namespace NStore.Persistence.Mongo
                         throw;
                     }
 
-                    //Need to understand what kind of exception we had, some of them could lead to a retry
-                    if (ex.WriteError.Category == ServerErrorCategory.DuplicateKey)
+                    switch (ClassifyWriteError(ex.WriteError))
                     {
-                        //Index violation, we do have a chunk that broke an unique index, we need to know if this is 
-                        //at partitionId level (concurrency) or at position level (UseLocalSequence == false and multiple process/appdomain are appending to the stream).
-#if NET8_0_OR_GREATER
-                        var messageSpan = ex.Message.AsSpan();
-                        if (messageSpan.Contains(PartitionIndexIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                        if (ex.Message.Contains(PartitionIndexIdx))
-#endif
-                        {
-                            // in this situation we have a concurrency exception, to avoid leaving a hole in the position sequence
-                            // we persist an empty chunk at this position
+                        case WriteJob.WriteResult.DuplicatedIndex:
                             await PersistAsEmptyAsync(chunk, cancellationToken).ConfigureAwait(false);
-                            _logger.LogInformation(
-                                $"DuplicateStreamIndexException: {ex.Message}.\n{ex.ToString()}");
+                            _logger.LogInformation($"DuplicateStreamIndexException: {ex.Message}.\n{ex}");
                             throw new DuplicateStreamIndexException(chunk.PartitionId, chunk.Index);
-                        }
 
-#if NET8_0_OR_GREATER
-                        if (messageSpan.Contains(PartitionOperationIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                        if (ex.Message.Contains(PartitionOperationIdx))
-#endif
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                            }
-
-                            //since we should ignore the chunk (already exist a chunk with that operation Id, we fill with a blank).
+                        case WriteJob.WriteResult.DuplicatedOperation:
+                            cancellationToken.ThrowIfCancellationRequested();
                             await PersistAsEmptyAsync(chunk, cancellationToken).ConfigureAwait(false);
                             return null;
-                        }
 
-#if NET8_0_OR_GREATER
-                        if (messageSpan.Contains("_id_".AsSpan(), StringComparison.Ordinal))
-#else
-                        if (ex.Message.Contains("_id_"))
-#endif
-                        {
-                            if (cancellationToken.IsCancellationRequested)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                            }
-
-                            // some other process steals the Position, we need to warn the user,
-                            // because too many of this error could suggest to enable UseLocalSequence
-                            // but we can retry because this is not an error at application level
-                            // it is only that mongodb have no way to generate a sqlserver identity like field
+                        case WriteJob.WriteResult.DuplicatedPosition:
+                            cancellationToken.ThrowIfCancellationRequested();
                             _logger.LogWarning(
                                 $@"Error writing chunk #{chunk.Position} - Some other process already wrote position {chunk.Position}. 
 Operation will be retried. 
@@ -1062,11 +997,11 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                             await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
                             chunk.RewritePosition(await GetNextId(1, cancellationToken).ConfigureAwait(false));
                             continue;
-                        }
-                    }
 
-                    _logger.LogError($"Error During InternalPersistAsync: {ex.Message}.\n{ex}");
-                    throw;
+                        default:
+                            _logger.LogError($"Error During InternalPersistAsync: {ex.Message}.\n{ex}");
+                            throw;
+                    }
                 }
             }
         }
@@ -1180,7 +1115,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
             }
         }
 
-        private async Task ReloadSequenceAsync(CancellationToken cancellationToken = default)
+        internal virtual async Task ReloadSequenceAsync(CancellationToken cancellationToken = default)
         {
             var filter = Builders<TChunk>.Filter.Empty;
             var lastRecord = await _chunks
@@ -1188,7 +1123,7 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
                 .SortByDescending(x => x.Position)
                 .Project(Builders<TChunk>.Projection.Include("_id"))
                 .Limit(1)
-                .ToCursorAsync()
+                .ToCursorAsync(cancellationToken)
                 .ConfigureAwait(false);
 
             var record = await lastRecord.FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
@@ -1319,179 +1254,192 @@ Chunk partition {chunk.PartitionId} index {chunk.Index} operationId {chunk.Opera
 
         public async Task AppendBatchAsync(WriteJob[] queue, CancellationToken cancellationToken)
         {
-            int retry = 0;
-            var insertCount = queue.Length;
-            var lastId = await GetNextId(insertCount, cancellationToken)
-                .ConfigureAwait(false);
+            var lastId = await GetNextId(queue.Length, cancellationToken).ConfigureAwait(false);
+            var jobs = CreateWriteJobs(queue, lastId - queue.Length + 1);
+            var options = new InsertManyOptions { IsOrdered = false };
+            var attempts = 0;
 
-            var firstId = lastId - insertCount + 1;
-            List<WriteJob> writeJobs = CreateWriteJobs(queue, insertCount, firstId);
-
-            var options = new InsertManyOptions()
-            {
-                IsOrdered = false,
-            };
-
-            // Simple retry loop: continue while there are jobs to save and retry count is less than max retries
-            while (writeJobs.Count > 0 && retry < _options.BatchAppendMaxRetries)
+            while (jobs.Count > 0 && attempts < _options.BatchAppendMaxRetries)
             {
                 try
                 {
-                    await _chunks
-                        .InsertManyAsync(writeJobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
+                    await InsertBatchAsync(jobs.Select(j => (TChunk)j.Chunk).ToArray(), options, cancellationToken)
                         .ConfigureAwait(false);
 
-                    // All succeeded, mark all jobs as committed
-                    foreach (var job in writeJobs)
-                    {
+                    foreach (var job in jobs)
                         job.Succeeded();
-                    }
 
-                    // Clear the list - all jobs succeeded we can exit.
-                    writeJobs.Clear();
+                    return;
                 }
-                catch (MongoBulkWriteException<TChunk> e)
+                catch (MongoBulkWriteException<TChunk> ex)
                 {
-                    retry++;
-                    var hasRecoverableError = false;
-                    var jobsToRetry = new List<WriteJob>();
-                    var jobsToRemove = new HashSet<WriteJob>();
-
-                    foreach (var err in e.WriteErrors)
+                    attempts++;
+                    var (conflicts, shouldThrow) = SettleBulkWriteFailure(jobs, ex);
+                    if (shouldThrow)
                     {
-                        var failedJob = writeJobs[err.Index];
-                        if (err.Category == ServerErrorCategory.DuplicateKey)
-                        {
-#if NET8_0_OR_GREATER
-                            var errorMessageSpan = err.Message.AsSpan();
-                            if (errorMessageSpan.Contains(PartitionIndexIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                            if (err.Message.Contains(PartitionIndexIdx))
-#endif
-                            {
-                                // Non-recoverable: duplicated index
-                                failedJob.Failed(WriteJob.WriteResult.DuplicatedIndex);
-                                jobsToRemove.Add(failedJob);
-                                continue;
-                            }
-
-#if NET8_0_OR_GREATER
-                            if (errorMessageSpan.Contains(PartitionOperationIdx.AsSpan(), StringComparison.Ordinal))
-#else
-                            if (err.Message.Contains(PartitionOperationIdx))
-#endif
-                            {
-                                // Non-recoverable: duplicated operation
-                                failedJob.Failed(WriteJob.WriteResult.DuplicatedOperation);
-                                jobsToRemove.Add(failedJob);
-                                continue;
-                            }
-
-#if NET8_0_OR_GREATER
-                            if (errorMessageSpan.Contains("_id_".AsSpan(), StringComparison.Ordinal))
-#else
-                            if (err.Message.Contains("_id_"))
-#endif
-                            {
-                                // Recoverable: duplicated position - can retry with new position
-                                failedJob.Failed(WriteJob.WriteResult.DuplicatedPosition);
-                                jobsToRetry.Add(failedJob);
-                                hasRecoverableError = true;
-                                continue;
-                            }
-                        }
-
-                        // Any other error type marks the job as failed (non-recoverable)
-                        failedJob.Failed(WriteJob.WriteResult.Failed);
-                        jobsToRemove.Add(failedJob);
+                        FailPositionConflicts(conflicts);
+                        throw;
                     }
 
-                    // Mark successfully written chunks
-                    for (var i = 0; i < writeJobs.Count; i++)
-                    {
-                        var job = writeJobs[i];
-                        // If the job is not in failed or retry lists, it succeeded
-                        if (!jobsToRemove.Contains(job) && !jobsToRetry.Contains(job))
-                        {
-                            job.Succeeded();
-                            jobsToRemove.Add(job);
-                        }
-                    }
-
-                    // Remove all succeeded and non-recoverable failed jobs from the list
-                    foreach (var job in jobsToRemove)
-                    {
-                        writeJobs.Remove(job);
-                    }
-
-                    if (hasRecoverableError && jobsToRetry.Count > 0)
-                    {
-                        await PrepareNewLoopData(writeJobs, jobsToRetry, cancellationToken).ConfigureAwait(false);
-                    }
+                    jobs = conflicts;
                 }
+
+                if (jobs.Count == 0)
+                    return;
+
+                if (attempts < _options.BatchAppendMaxRetries)
+                    await PrepareRetryAsync(jobs, cancellationToken).ConfigureAwait(false);
             }
 
-            // Check if we exited due to retry limit
-            if (retry >= _options.BatchAppendMaxRetries)
+            if (jobs.Count > 0)
+                await HandleRetryLimitExceededAsync(jobs, attempts, cancellationToken).ConfigureAwait(false);
+        }
+
+        private (List<WriteJob> Conflicts, bool ShouldThrow) SettleBulkWriteFailure(
+            List<WriteJob> jobs, MongoBulkWriteException<TChunk> ex)
+        {
+            var conflicts = new List<WriteJob>();
+            var failedJobs = new HashSet<WriteJob>();
+            var hasUnhandledError = false;
+            foreach (var error in ex.WriteErrors)
             {
-                // Mark remaining jobs as failed with DuplicatedPosition before throwing
-                foreach (var job in writeJobs)
+                var job = jobs[error.Index];
+                failedJobs.Add(job);
+                var result = ClassifyWriteError(error);
+                if (result == WriteJob.WriteResult.DuplicatedPosition)
                 {
-                    if (job.Result == WriteJob.WriteResult.None || job.Result == WriteJob.WriteResult.DuplicatedPosition)
-                    {
-                        job.Failed(WriteJob.WriteResult.DuplicatedPosition);
-                    }
+                    // Failed clears the chunk, so defer it until we know we cannot retry.
+                    conflicts.Add(job);
+                    continue;
                 }
 
-                var failedJobsCount = writeJobs.Count;
-                _logger.LogError($"Error During AppendBatchAsync. Reached maximum retry limit of {_options.BatchAppendMaxRetries}. Failed jobs: {failedJobsCount}");
-                throw new BatchRetryLimitExceededException(retry, _options.BatchAppendMaxRetries, failedJobsCount);
+                hasUnhandledError |= result == WriteJob.WriteResult.Failed;
+                job.Failed(result);
+            }
+
+            var allProcessed = ex.UnprocessedRequests.Count == 0;
+            if (ex.WriteConcernError != null || (!allProcessed && ex.Result?.IsAcknowledged != true))
+                return (conflicts, true);
+
+            // A partial batch can confirm only the requests the server processed.
+            var processedPositions = allProcessed
+                ? null
+                : new HashSet<long>(ex.Result.ProcessedRequests.OfType<InsertOneModel<TChunk>>()
+                    .Select(request => request.Document.Position));
+
+            foreach (var job in jobs)
+            {
+                if (!failedJobs.Contains(job) && (processedPositions == null || processedPositions.Contains(job.Position)))
+                    job.Succeeded();
+            }
+
+            return (conflicts, !allProcessed || hasUnhandledError);
+        }
+
+        private async Task PrepareRetryAsync(List<WriteJob> conflicts, CancellationToken cancellationToken)
+        {
+            try
+            {
+                if (_options.UseLocalSequence)
+                    await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
+
+                await ReassignPositionsAsync(conflicts, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // No new insert was attempted, so the previous conflicts are still definitive.
+                FailPositionConflicts(conflicts);
+                throw;
             }
         }
 
-        private async Task PrepareNewLoopData(List<WriteJob> writeJobs, List<WriteJob> jobsToRetry, CancellationToken cancellationToken)
+        private async Task HandleRetryLimitExceededAsync(
+            List<WriteJob> conflicts, int attempts, CancellationToken cancellationToken)
         {
-            // Reload sequence and prepare retry for failed chunks only
+            FailPositionConflicts(conflicts);
+
+            // Refresh only for the next batch, preserving the known outcome.
+            if (attempts > 0 && _options.UseLocalSequence)
+            {
+                try
+                {
+                    await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                {
+                    throw new BatchRetryLimitExceededException(attempts, _options.BatchAppendMaxRetries, conflicts.Count, ex);
+                }
+            }
+
+            _logger.LogError($"Error During AppendBatchAsync. Reached maximum retry limit of {_options.BatchAppendMaxRetries}. Failed jobs: {conflicts.Count}");
+            throw new BatchRetryLimitExceededException(attempts, _options.BatchAppendMaxRetries, conflicts.Count);
+        }
+
+        private static void FailPositionConflicts(List<WriteJob> jobs)
+        {
+            foreach (var job in jobs)
+                job.Failed(WriteJob.WriteResult.DuplicatedPosition);
+        }
+
+        private WriteJob.WriteResult ClassifyWriteError(WriteError error)
+        {
+            if (error?.Category != ServerErrorCategory.DuplicateKey)
+                return WriteJob.WriteResult.Failed;
+
+            // The driver can omit keyPattern. Collection names and duplicate values can contain index names.
+            var marker = $" collection: {_partitionsDb.DatabaseNamespace.DatabaseName}.{_options.PartitionsCollectionName} index: ";
+            var start = error.Message.IndexOf(marker, StringComparison.Ordinal);
+            if (start < 0)
+                return WriteJob.WriteResult.Failed;
+
+            start += marker.Length;
+            var end = error.Message.IndexOf(" dup key:", start, StringComparison.Ordinal);
+            if (end < 0)
+                return WriteJob.WriteResult.Failed;
+
+            // Non-simple indexes include their collation between the index name and the duplicate key.
+            var collation = error.Message.IndexOf(" collation: {", start, end - start, StringComparison.Ordinal);
+            if (collation >= 0)
+                end = collation;
+
+            return error.Message.Substring(start, end - start) switch
+            {
+                PartitionIndexIdx => WriteJob.WriteResult.DuplicatedIndex,
+                PartitionOperationIdx => WriteJob.WriteResult.DuplicatedOperation,
+                "_id_" => WriteJob.WriteResult.DuplicatedPosition,
+                _ => WriteJob.WriteResult.Failed
+            };
+        }
+
+        internal virtual Task InsertBatchAsync(TChunk[] chunks, InsertManyOptions options, CancellationToken cancellationToken)
+        {
+            return _chunks.InsertManyAsync(chunks, options, cancellationToken);
+        }
+
+        private async Task ReassignPositionsAsync(List<WriteJob> jobsToRetry, CancellationToken cancellationToken)
+        {
             _logger.LogWarning($@"Error writing batch - Some positions were already taken.
 Operation will be retried for failed chunks only.
 If you see too many of this kind of errors, consider disabling UseLocalSequence because multiple processes are using the very same counter.");
-
-            await ReloadSequenceAsync(cancellationToken).ConfigureAwait(false);
 
             // Get new positions for retry chunks
             var newLastId = await GetNextId(jobsToRetry.Count, cancellationToken).ConfigureAwait(false);
             var newFirstId = newLastId - jobsToRetry.Count + 1;
 
-            // Create new chunks with new positions for retry jobs
             for (var i = 0; i < jobsToRetry.Count; i++)
             {
                 var job = jobsToRetry[i];
-
-                var newChunk = new TChunk();
-                newChunk.Init(
-                    newFirstId + i,
-                    job.PartitionId,
-                    job.Index,
-                    _mongoPayloadSerializer.Serialize(job.Payload),
-                    job.OperationId
-                );
-
-                // Set new chunk and reset result to None for retry
-                job.SetChunk(newChunk);
-                job.Failed(WriteJob.WriteResult.None);
+                var chunk = (TChunk)job.Chunk;
+                chunk.RewritePosition(newFirstId + i);
+                job.SetChunk(chunk);
             }
-
-            // Remove retry jobs from main list (they were marked as failed)
-            // and rebuild the writeJobs list with only retry jobs
-            writeJobs.Clear();
-            writeJobs.AddRange(jobsToRetry);
         }
 
-        private List<WriteJob> CreateWriteJobs(WriteJob[] queue, int insertCount, long firstId)
+        private List<WriteJob> CreateWriteJobs(WriteJob[] queue, long firstId)
         {
             // Create write jobs list and set chunks before saving
-            var writeJobs = new List<WriteJob>(insertCount);
-            for (var currentIdx = 0; currentIdx < insertCount; currentIdx++)
+            var writeJobs = new List<WriteJob>(queue.Length);
+            for (var currentIdx = 0; currentIdx < queue.Length; currentIdx++)
             {
                 var job = queue[currentIdx];
                 long id = firstId + currentIdx;

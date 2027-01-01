@@ -11,7 +11,7 @@ using Xunit.Abstractions;
 namespace NStore.Persistence.Mongo.Tests
 {
     // ReSharper disable once InconsistentNaming
-    public class mongodb_parallel_extension_batch_insert_performance_tests : MongoBatchInsertPerformanceTestBase
+    public partial class mongodb_parallel_extension_batch_insert_performance_tests : MongoBatchInsertPerformanceTestBase
     {
         public mongodb_parallel_extension_batch_insert_performance_tests(ITestOutputHelper output) : base(output)
         {
@@ -34,6 +34,11 @@ namespace NStore.Persistence.Mongo.Tests
             var warmupBatches = perfSettings.WarmupBatches;
             var configuredProgressEveryBatches = perfSettings.ProgressEveryBatches > 0 ? (int?)perfSettings.ProgressEveryBatches : null;
             var scenarios = LoadScenarios(perfSettings, partitionCount);
+
+            foreach (var scenario in scenarios)
+            {
+                ValidateJobCounts(scenario, warmupBatches, perfSettings.ParallelBatchSize, perfSettings.MaxJobsPerExtensionCall);
+            }
 
             var suiteLogFile = ResolveSuiteLogFilePath(
                 perfSettings.SuiteLogFile,
@@ -73,6 +78,7 @@ namespace NStore.Persistence.Mongo.Tests
                     scenario,
                     partitionCount,
                     warmupBatches,
+                    perfSettings.MaxJobsPerExtensionCall,
                     configuredProgressEveryBatches,
                     mongoTargetUrl,
                     scenarioLogFile,
@@ -98,37 +104,50 @@ namespace NStore.Persistence.Mongo.Tests
             Output.WriteLine(summaryLine);
         }
 
+        private static (int BatchSize, long WarmupJobs) ValidateJobCounts(
+            PerfTestConfiguration scenario, int warmupBatches, int batchOverride, int maxJobsPerCall)
+        {
+            var batchSize = batchOverride > 0 ? batchOverride : scenario.BatchSize;
+            var warmupJobsCount = (long)warmupBatches * batchSize;
+            if (maxJobsPerCall <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxJobsPerCall), maxJobsPerCall, "MaxJobsPerExtensionCall must be positive.");
+            }
+
+            void CheckJobCount(long count, string phase)
+            {
+                if (count > maxJobsPerCall)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(maxJobsPerCall), count,
+                        $"Scenario '{scenario.Name}' requires {count} jobs for {phase}; MaxJobsPerExtensionCall is {maxJobsPerCall}.");
+                }
+            }
+
+            // Validate both allocations before preparing payloads or executing the warm-up.
+            CheckJobCount(scenario.TotalChunks, "the measured call");
+            CheckJobCount(warmupJobsCount, "warm-up");
+
+            return (batchSize, warmupJobsCount);
+        }
+
         private async Task<PerfRunResult> RunExtensionScenarioAsync(
             IEnhancedPersistence batcher,
             PerfTestConfiguration scenario,
             int partitionCount,
             int warmupBatches,
+            int maxJobsPerCall,
             int? configuredProgressEveryBatches,
             string mongoTargetUrl,
             string logFile,
             MongoBatchInsertPerfSettings perfSettings,
             CancellationToken testCancellationToken)
         {
-            var configuredWriterCount = ResolveEffectiveWriterCount(
-                scenario.Writers,
-                CalculateTotalBatches(scenario),
-                partitionCount);
-
-            var resolvedParallelOptions = new ParallelBatchAppendOptions(
-                batchSize: perfSettings.ParallelBatchSize > 0 ? perfSettings.ParallelBatchSize : scenario.BatchSize,
-                maxWriters: perfSettings.ParallelWriters > 0 ? perfSettings.ParallelWriters : configuredWriterCount);
-
-            if (scenario.TotalChunks > int.MaxValue)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(scenario),
-                    scenario.TotalChunks,
-                    $"Scenario '{scenario.Name}' requires {scenario.TotalChunks} jobs, which exceeds the maximum supported queue size ({int.MaxValue}).");
-            }
-
-            var totalBatches = (scenario.TotalChunks + resolvedParallelOptions.BatchSize - 1) /
-                               resolvedParallelOptions.BatchSize;
-            var effectiveWriterCount = resolvedParallelOptions.MaxWriters;
+            var (batchSize, warmupJobsCount) = ValidateJobCounts(scenario, warmupBatches, perfSettings.ParallelBatchSize, maxJobsPerCall);
+            var totalBatches = (scenario.TotalChunks + batchSize - 1) / batchSize;
+            var effectiveWriterCount = perfSettings.ParallelWriters > 0
+                ? perfSettings.ParallelWriters
+                : ResolveEffectiveWriterCount(scenario.Writers, CalculateTotalBatches(scenario), partitionCount);
+            var resolvedParallelOptions = new ParallelBatchAppendOptions(batchSize, effectiveWriterCount);
             var progressEveryBatches = ResolveProgressEveryBatches(configuredProgressEveryBatches, totalBatches);
             var representativePayloadSizeBytes = EstimatePayloadSizeBytes(
                 CreateComplexPayload(1, "perf-stream-0000", 1));
@@ -157,152 +176,61 @@ namespace NStore.Persistence.Mongo.Tests
                 mongoTargetUrl,
                 logFile);
 
+            var singleWriterState = new WriterPartitionState(0, partitionCount);
+            if (warmupJobsCount > 0)
             {
-                var singleWriterState = new WriterPartitionState(0, partitionCount);
-                long nextId = 0;
-                long warmupInserted = 0;
-                var warmupTotalChunks = (long)warmupBatches * scenario.BatchSize;
-                if (warmupTotalChunks > int.MaxValue)
-                {
-                    throw new ArgumentOutOfRangeException(
-                        nameof(warmupBatches),
-                        $"Warmup for scenario '{scenario.Name}' requires {warmupTotalChunks} jobs, which exceeds the maximum supported queue size ({int.MaxValue}).");
-                }
+                var warmupJobs = CreateJobs(0, (int)warmupJobsCount, singleWriterState);
 
-                if (warmupTotalChunks > 0)
-                {
-                    var warmupJobs = CreateJobs(nextId, (int)warmupTotalChunks, singleWriterState);
-                    nextId += warmupTotalChunks;
-                    warmupInserted += warmupTotalChunks;
-
-                    await batcher.AppendBatchAsync(warmupJobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
-                    Assert.All(warmupJobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
-                }
-
-                var totalStopwatch = Stopwatch.StartNew();
-                var windowStopwatch = Stopwatch.StartNew();
-                var windowDurationSamples = new List<double>(DurationSampleLimit);
-                var overallDurationSamples = new List<double>(DurationSampleLimit);
-                var windowSampler = new Random(17);
-                var overallSampler = new Random(31);
-                long windowSampleSeen = 0;
-                long overallSampleSeen = 0;
-                long windowBatchCount = 0;
-                double windowBatchDurationSumMs = 0;
-
-                long insertedTotal = 0;
-                long windowInserted = 0;
-                double? baselineAvgBatchMs = null;
-                double worstDegradation = 0;
-                double lastDegradation = 0;
-
-                long completedBatches = 0;
-                async Task ProcessBatchResultAsync(BatchExecutionResult result)
-                {
-                    completedBatches++;
-                    insertedTotal += result.BatchSize;
-                    windowInserted += result.BatchSize;
-                    windowBatchCount++;
-                    windowBatchDurationSumMs += result.BatchDurationMs;
-                    AddDurationSample(windowDurationSamples, ref windowSampleSeen, result.BatchDurationMs, windowSampler);
-                    AddDurationSample(overallDurationSamples, ref overallSampleSeen, result.BatchDurationMs, overallSampler);
-
-                    var shouldLogProgress = completedBatches % progressEveryBatches == 0 || insertedTotal >= scenario.TotalChunks;
-                    if (!shouldLogProgress)
-                    {
-                        return;
-                    }
-
-                    var windowAvgBatchMs = windowBatchDurationSumMs / Math.Max(windowBatchCount, 1);
-                    var windowP95BatchMs = windowDurationSamples.Count == 0
-                        ? 0
-                        : Percentile(windowDurationSamples, 0.95);
-                    var elapsedWindowSeconds = Math.Max(windowStopwatch.Elapsed.TotalSeconds, double.Epsilon);
-                    var windowThroughput = windowInserted / elapsedWindowSeconds;
-                    var elapsedTotalSeconds = totalStopwatch.Elapsed.TotalSeconds;
-                    var progressPct = insertedTotal * 100d / scenario.TotalChunks;
-
-                    if (!baselineAvgBatchMs.HasValue)
-                    {
-                        baselineAvgBatchMs = windowAvgBatchMs;
-                    }
-
-                    var degradation = windowAvgBatchMs / baselineAvgBatchMs.Value;
-                    worstDegradation = Math.Max(worstDegradation, degradation);
-                    lastDegradation = degradation;
-
-                    var lastPosition = warmupInserted + insertedTotal;
-                    var line = await writer.WriteScenarioProgressAsync(
-                            completedBatches,
-                            insertedTotal,
-                            scenario,
-                            progressPct,
-                            windowBatchCount,
-                            windowAvgBatchMs,
-                            windowP95BatchMs,
-                            windowThroughput,
-                            elapsedTotalSeconds,
-                            degradation,
-                            lastPosition)
-                        .ConfigureAwait(false);
-
-                    Output.WriteLine(line);
-
-                    windowDurationSamples.Clear();
-                    windowSampleSeen = 0;
-                    windowBatchCount = 0;
-                    windowBatchDurationSumMs = 0;
-                    windowInserted = 0;
-                    windowStopwatch.Restart();
-                }
-
-                var jobs = CreateJobs(nextId, (int)scenario.TotalChunks, singleWriterState);
-                var batchStopwatch = Stopwatch.StartNew();
-                await batcher.AppendBatchAsync(jobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
-                batchStopwatch.Stop();
-                Assert.All(jobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
-
-                await ProcessBatchResultAsync(
-                        new BatchExecutionResult(
-                            jobs.Length,
-                            batchStopwatch.Elapsed.TotalMilliseconds))
-                    .ConfigureAwait(false);
-
-                totalStopwatch.Stop();
-                var medianSingleBatchMs = overallDurationSamples.Count == 0
-                    ? 0
-                    : Percentile(overallDurationSamples, 0.50);
-
-                var summaryLine = await writer.WriteScenarioSummaryAsync(
-                        scenario,
-                        totalStopwatch.Elapsed.TotalSeconds,
-                        medianSingleBatchMs,
-                        representativePayloadSizeBytes,
-                        lastDegradation,
-                        worstDegradation)
-                    .ConfigureAwait(false);
-
-                Output.WriteLine(summaryLine);
-                Output.WriteLine($"Mongo batch scenario log: {logFile}");
-
-                return new PerfRunResult
-                {
-                    ScenarioName = scenario.Name,
-                    BatchSize = scenario.BatchSize,
-                    WriterCount = scenario.Writers,
-                    EffectiveWriterCount = effectiveWriterCount,
-                    TotalChunks = scenario.TotalChunks,
-                    PartitionCount = partitionCount,
-                    TotalBatches = totalBatches,
-                    TotalElapsedSeconds = totalStopwatch.Elapsed.TotalSeconds,
-                    OverallThroughputItemsPerSecond = scenario.TotalChunks / Math.Max(totalStopwatch.Elapsed.TotalSeconds, double.Epsilon),
-                    MedianSingleBatchMs = medianSingleBatchMs,
-                    RepresentativePayloadSizeBytes = representativePayloadSizeBytes,
-                    LastDegradation = lastDegradation,
-                    WorstDegradation = worstDegradation,
-                    ScenarioLogFile = logFile
-                };
+                await batcher.AppendBatchAsync(warmupJobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
+                Assert.All(warmupJobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
             }
+
+            var totalStopwatch = Stopwatch.StartNew();
+            var jobs = CreateJobs(warmupJobsCount, (int)scenario.TotalChunks, singleWriterState);
+            var callStopwatch = Stopwatch.StartNew();
+            await batcher.AppendBatchAsync(jobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
+            callStopwatch.Stop();
+            Assert.All(jobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
+
+            // One call supplies the only sample and is its own baseline in the shared CSV format.
+            const double baseline = 1;
+            var callMs = callStopwatch.Elapsed.TotalMilliseconds;
+            var elapsed = totalStopwatch.Elapsed.TotalSeconds;
+            var line = await writer.WriteScenarioProgressAsync(
+                completedBatches: 1, insertedTotal: jobs.Length, scenario: scenario,
+                progressPct: 100, windowBatchCount: 1,
+                windowAvgBatchMs: callMs, windowP95BatchMs: callMs,
+                windowThroughput: jobs.Length / Math.Max(elapsed, double.Epsilon),
+                elapsedTotalSeconds: elapsed, degradation: baseline,
+                lastPosition: warmupJobsCount + jobs.Length).ConfigureAwait(false);
+            Output.WriteLine(line);
+            totalStopwatch.Stop();
+
+            var result = new PerfRunResult
+            {
+                ScenarioName = scenario.Name,
+                BatchSize = scenario.BatchSize,
+                WriterCount = scenario.Writers,
+                EffectiveWriterCount = effectiveWriterCount,
+                TotalChunks = scenario.TotalChunks,
+                PartitionCount = partitionCount,
+                TotalBatches = totalBatches,
+                TotalElapsedSeconds = totalStopwatch.Elapsed.TotalSeconds,
+                OverallThroughputItemsPerSecond = scenario.TotalChunks / Math.Max(totalStopwatch.Elapsed.TotalSeconds, double.Epsilon),
+                AppendCallElapsedSeconds = callStopwatch.Elapsed.TotalSeconds,
+                MedianSingleBatchMs = callMs,
+                RepresentativePayloadSizeBytes = representativePayloadSizeBytes,
+                LastDegradation = baseline,
+                WorstDegradation = baseline,
+                ScenarioLogFile = logFile
+            };
+            var summaryLine = await writer.WriteScenarioSummaryAsync(
+                scenario, result.TotalElapsedSeconds, callMs, representativePayloadSizeBytes,
+                result.LastDegradation, result.WorstDegradation, result)
+                .ConfigureAwait(false);
+            Output.WriteLine(summaryLine);
+            Output.WriteLine($"Mongo batch scenario log: {logFile}");
+            return result;
         }
     }
 }
