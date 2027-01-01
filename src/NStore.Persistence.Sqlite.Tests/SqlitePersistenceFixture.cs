@@ -10,27 +10,21 @@ namespace NStore.Persistence.Tests
 {
     public partial class BasePersistenceTest
     {
-        private string ConnectionString;
         private const string TestSuitePrefix = "Sqlite";
 
-        private void Connect()
+        protected SqlitePersistence Create(bool dropOnInit)
         {
             var pathToFile = $"{_testRunId}.db";
-            ConnectionString = $"Data Source={pathToFile}";
-
-            var fileName = Path.GetFullPath(pathToFile);
-            FileUtils.SafeDelete(fileName);
-        }
-
-        protected IPersistence Create(bool dropOnInit)
-        {
-            Connect();
+            if (dropOnInit)
+            {
+                FileUtils.SafeDelete(Path.GetFullPath(pathToFile));
+            }
 
             _logger.LogInformation("Starting test #{number}", _testRunId);
 
             var options = new SqlitePersistenceOptions(LoggerFactory)
             {
-                ConnectionString = ConnectionString,
+                ConnectionString = $"Data Source={pathToFile}",
                 StreamsTableName = "streams_" + _testRunId + "_" + GetType().Name,
                 Serializer = new JsonSqliteSerializer()
             };
