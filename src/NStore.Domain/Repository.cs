@@ -26,13 +26,16 @@ namespace NStore.Domain
         private readonly ISnapshotStore _snapshots;
         private readonly RepositoryOperation _operation = new RepositoryOperation();
 
+        /// <summary>Whether to append a changeset even when the aggregate has no pending events.</summary>
         public bool PersistEmptyChangeset { get; set; } = false;
 
+        /// <summary>Creates a unit of work that replays events without a snapshot store.</summary>
         public Repository(IAggregateFactory factory, IStreamsFactory streams)
             : this(factory, streams, (ISnapshotStore) null)
         {
         }
 
+        /// <summary>Creates a unit of work with an optional snapshot store.</summary>
         public Repository(IAggregateFactory factory, IStreamsFactory streams, ISnapshotStore snapshots)
         {
             _factory = factory;
@@ -40,16 +43,19 @@ namespace NStore.Domain
             _snapshots = snapshots;
         }
 
+        /// <inheritdoc/>
         public Task<IAggregate> GetByIdAsync(Type aggregateType, string id)
         {
             return GetByIdAsync(aggregateType, id, CancellationToken.None);
         }
 
+        /// <inheritdoc/>
         public Task<T> GetByIdAsync<T>(string id) where T : IAggregate
         {
             return this.GetByIdAsync<T>(id, CancellationToken.None);
         }
 
+        /// <inheritdoc/>
         public async Task<IAggregate> GetByIdAsync(Type aggregateType, string id, CancellationToken cancellationToken)
         {
             using (_operation.Enter())
@@ -69,7 +75,6 @@ namespace NStore.Domain
                     snapshot = await _snapshots.GetLastAsync(id, cancellationToken).ConfigureAwait(false);
                     if (snapshot != null)
                     {
-                        //@@REVIEW: invalidate snapshot on false?
                         snapshottable.TryRestore(snapshot);
                     }
                 }
@@ -78,13 +83,9 @@ namespace NStore.Domain
                 {
                     aggregate.Init(id);
                 }
-                else
+                else if (aggregate.Id != id)
                 {
-                    // factory gave us already initialized aggregate?, it is strange, lets check the id.
-                    if (aggregate.Id != id)
-                    {
-                        throw new AggregateAlreadyInitializedException(aggregateType, id);
-                    }
+                    throw new AggregateAlreadyInitializedException(aggregateType, id);
                 }
 
                 var stream = OpenStream(id);
@@ -98,14 +99,11 @@ namespace NStore.Domain
                 });
                 var consumer = ConfigureConsumer(subscription, cancellationToken);
 
-                // we use aggregate.Version because snapshot could be rejected
-                // Starting point is inclusive, so almost one changeset should be loaded
-                // aggregate will ignore because ApplyChanges is idempotent
+                // Read inclusively from the version the aggregate accepted. Replaying that version is idempotent.
                 await stream.ReadAsync(consumer, aggregate.Version, long.MaxValue, cancellationToken).ConfigureAwait(false);
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                //Check lambda subscription for errors.
                 if (subscription.Failed)
                 {
                     throw new RepositoryReadException($"Error reading aggregate {id}", subscription.LastError);
@@ -113,7 +111,6 @@ namespace NStore.Domain
 
                 persister.Loaded();
 
-                // no data from stream, we cannot validate the aggregate
                 if (snapshot != null && readCount == 0)
                 {
                     throw new StaleSnapshotException(snapshot.SourceId, snapshot.SourceVersion);
@@ -124,6 +121,7 @@ namespace NStore.Domain
             }
         }
 
+        /// <inheritdoc/>
         public async Task<T> GetByIdAsync<T>(
             string id,
             CancellationToken cancellationToken
@@ -132,21 +130,25 @@ namespace NStore.Domain
             return (T) await GetByIdAsync(typeof(T), id, cancellationToken).ConfigureAwait(false);
         }
 
+        /// <summary>Allows a derived repository to wrap the subscription used for event replay.</summary>
         protected virtual ISubscription ConfigureConsumer(ISubscription consumer, CancellationToken token)
         {
             return consumer;
         }
 
+        /// <inheritdoc/>
         public Task SaveAsync(IAggregate aggregate, string operationId)
         {
             return this.SaveAsync(aggregate, operationId, null, default(CancellationToken));
         }
 
+        /// <inheritdoc/>
         public Task SaveAsync(IAggregate aggregate, string operationId, Action<IHeadersAccessor> headers)
         {
             return this.SaveAsync(aggregate, operationId, headers, default(CancellationToken));
         }
 
+        /// <inheritdoc/>
         public async Task SaveAsync(
             IAggregate aggregate,
             string operationId,
@@ -177,7 +179,7 @@ namespace NStore.Domain
                 {
                     var check = checker.CheckInvariants();
 
-                    // checks for idempotency
+                    // A retry can violate an invariant because the original operation already succeeded.
                     if (check.IsInvalid && await stream.ContainsOperationAsync(operationId).ConfigureAwait(false))
                     {
                         return;
@@ -197,6 +199,8 @@ namespace NStore.Domain
                 }
 
                 persister.Persisted(changeSet);
+
+                // A failed first append must allow a retry with a fresh instance.
                 if (!tracked)
                     _trackingAggregates.Add(aggregate.Id, aggregate);
 
@@ -208,6 +212,7 @@ namespace NStore.Domain
             }
         }
 
+        /// <summary>Opens a stream and reuses its concurrency version until the repository is cleared.</summary>
         protected virtual IStream OpenStream(string streamId)
         {
             if (_openedStreams.TryGetValue(streamId, out IStream stream))
@@ -236,6 +241,7 @@ namespace NStore.Domain
             throw new RepositoryMismatchException($"Aggregate {aggregate.Id} was not loaded by this repository");
         }
 
+        /// <inheritdoc/>
         public void Clear()
         {
             using (_operation.Enter())
