@@ -176,140 +176,61 @@ namespace NStore.Persistence.Mongo.Tests
                 mongoTargetUrl,
                 logFile);
 
+            var singleWriterState = new WriterPartitionState(0, partitionCount);
+            if (warmupJobsCount > 0)
             {
-                var singleWriterState = new WriterPartitionState(0, partitionCount);
-                long nextId = 0;
-                long warmupInserted = 0;
-                if (warmupJobsCount > 0)
-                {
-                    var warmupJobs = CreateJobs(nextId, (int)warmupJobsCount, singleWriterState);
-                    nextId += warmupJobsCount;
-                    warmupInserted += warmupJobsCount;
+                var warmupJobs = CreateJobs(0, (int)warmupJobsCount, singleWriterState);
 
-                    await batcher.AppendBatchAsync(warmupJobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
-                    Assert.All(warmupJobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
-                }
-
-                var totalStopwatch = Stopwatch.StartNew();
-                var windowStopwatch = Stopwatch.StartNew();
-                var windowDurationSamples = new List<double>(DurationSampleLimit);
-                var overallDurationSamples = new List<double>(DurationSampleLimit);
-                var windowSampler = new Random(17);
-                var overallSampler = new Random(31);
-                long windowSampleSeen = 0;
-                long overallSampleSeen = 0;
-                long windowBatchCount = 0;
-                double windowBatchDurationSumMs = 0;
-
-                long insertedTotal = 0;
-                long windowInserted = 0;
-                double? baselineAvgBatchMs = null;
-                double worstDegradation = 0;
-                double lastDegradation = 0;
-
-                long completedBatches = 0;
-                async Task ProcessBatchResultAsync(BatchExecutionResult result)
-                {
-                    completedBatches++;
-                    insertedTotal += result.BatchSize;
-                    windowInserted += result.BatchSize;
-                    windowBatchCount++;
-                    windowBatchDurationSumMs += result.BatchDurationMs;
-                    AddDurationSample(windowDurationSamples, ref windowSampleSeen, result.BatchDurationMs, windowSampler);
-                    AddDurationSample(overallDurationSamples, ref overallSampleSeen, result.BatchDurationMs, overallSampler);
-
-                    var shouldLogProgress = completedBatches % progressEveryBatches == 0 || insertedTotal >= scenario.TotalChunks;
-                    if (!shouldLogProgress)
-                    {
-                        return;
-                    }
-
-                    var windowAvgBatchMs = windowBatchDurationSumMs / Math.Max(windowBatchCount, 1);
-                    var windowP95BatchMs = windowDurationSamples.Count == 0
-                        ? 0
-                        : Percentile(windowDurationSamples, 0.95);
-                    var elapsedWindowSeconds = Math.Max(windowStopwatch.Elapsed.TotalSeconds, double.Epsilon);
-                    var windowThroughput = windowInserted / elapsedWindowSeconds;
-                    var elapsedTotalSeconds = totalStopwatch.Elapsed.TotalSeconds;
-                    var progressPct = insertedTotal * 100d / scenario.TotalChunks;
-
-                    if (!baselineAvgBatchMs.HasValue)
-                    {
-                        baselineAvgBatchMs = windowAvgBatchMs;
-                    }
-
-                    var degradation = windowAvgBatchMs / baselineAvgBatchMs.Value;
-                    worstDegradation = Math.Max(worstDegradation, degradation);
-                    lastDegradation = degradation;
-
-                    var lastPosition = warmupInserted + insertedTotal;
-                    var line = await writer.WriteScenarioProgressAsync(
-                            completedBatches,
-                            insertedTotal,
-                            scenario,
-                            progressPct,
-                            windowBatchCount,
-                            windowAvgBatchMs,
-                            windowP95BatchMs,
-                            windowThroughput,
-                            elapsedTotalSeconds,
-                            degradation,
-                            lastPosition)
-                        .ConfigureAwait(false);
-
-                    Output.WriteLine(line);
-
-                    windowDurationSamples.Clear();
-                    windowSampleSeen = 0;
-                    windowBatchCount = 0;
-                    windowBatchDurationSumMs = 0;
-                    windowInserted = 0;
-                    windowStopwatch.Restart();
-                }
-
-                var jobs = CreateJobs(nextId, (int)scenario.TotalChunks, singleWriterState);
-                var batchStopwatch = Stopwatch.StartNew();
-                await batcher.AppendBatchAsync(jobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
-                batchStopwatch.Stop();
-                Assert.All(jobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
-
-                await ProcessBatchResultAsync(
-                        new BatchExecutionResult(
-                            jobs.Length,
-                            batchStopwatch.Elapsed.TotalMilliseconds))
-                    .ConfigureAwait(false);
-
-                totalStopwatch.Stop();
-                var medianSingleBatchMs = overallDurationSamples.Count == 0
-                    ? 0
-                    : Percentile(overallDurationSamples, 0.50);
-
-                var result = new PerfRunResult
-                {
-                    ScenarioName = scenario.Name,
-                    BatchSize = scenario.BatchSize,
-                    WriterCount = scenario.Writers,
-                    EffectiveWriterCount = effectiveWriterCount,
-                    TotalChunks = scenario.TotalChunks,
-                    PartitionCount = partitionCount,
-                    TotalBatches = totalBatches,
-                    TotalElapsedSeconds = totalStopwatch.Elapsed.TotalSeconds,
-                    OverallThroughputItemsPerSecond = scenario.TotalChunks / Math.Max(totalStopwatch.Elapsed.TotalSeconds, double.Epsilon),
-                    AppendCallElapsedSeconds = batchStopwatch.Elapsed.TotalSeconds,
-                    MedianSingleBatchMs = medianSingleBatchMs,
-                    RepresentativePayloadSizeBytes = representativePayloadSizeBytes,
-                    LastDegradation = lastDegradation,
-                    WorstDegradation = worstDegradation,
-                    ScenarioLogFile = logFile
-                };
-                var summaryLine = await writer.WriteScenarioSummaryAsync(
-                    scenario, result.TotalElapsedSeconds, medianSingleBatchMs, representativePayloadSizeBytes,
-                    lastDegradation, worstDegradation, result)
-                    .ConfigureAwait(false);
-                Output.WriteLine(summaryLine);
-                Output.WriteLine($"Mongo batch scenario log: {logFile}");
-                return result;
+                await batcher.AppendBatchAsync(warmupJobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
+                Assert.All(warmupJobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
             }
+
+            var totalStopwatch = Stopwatch.StartNew();
+            var jobs = CreateJobs(warmupJobsCount, (int)scenario.TotalChunks, singleWriterState);
+            var callStopwatch = Stopwatch.StartNew();
+            await batcher.AppendBatchAsync(jobs, resolvedParallelOptions, testCancellationToken).ConfigureAwait(false);
+            callStopwatch.Stop();
+            Assert.All(jobs, job => Assert.Equal(WriteJob.WriteResult.Committed, job.Result));
+
+            // One call supplies the only sample and is its own baseline in the shared CSV format.
+            const double baseline = 1;
+            var callMs = callStopwatch.Elapsed.TotalMilliseconds;
+            var elapsed = totalStopwatch.Elapsed.TotalSeconds;
+            var line = await writer.WriteScenarioProgressAsync(
+                completedBatches: 1, insertedTotal: jobs.Length, scenario: scenario,
+                progressPct: 100, windowBatchCount: 1,
+                windowAvgBatchMs: callMs, windowP95BatchMs: callMs,
+                windowThroughput: jobs.Length / Math.Max(elapsed, double.Epsilon),
+                elapsedTotalSeconds: elapsed, degradation: baseline,
+                lastPosition: warmupJobsCount + jobs.Length).ConfigureAwait(false);
+            Output.WriteLine(line);
+            totalStopwatch.Stop();
+
+            var result = new PerfRunResult
+            {
+                ScenarioName = scenario.Name,
+                BatchSize = scenario.BatchSize,
+                WriterCount = scenario.Writers,
+                EffectiveWriterCount = effectiveWriterCount,
+                TotalChunks = scenario.TotalChunks,
+                PartitionCount = partitionCount,
+                TotalBatches = totalBatches,
+                TotalElapsedSeconds = totalStopwatch.Elapsed.TotalSeconds,
+                OverallThroughputItemsPerSecond = scenario.TotalChunks / Math.Max(totalStopwatch.Elapsed.TotalSeconds, double.Epsilon),
+                AppendCallElapsedSeconds = callStopwatch.Elapsed.TotalSeconds,
+                MedianSingleBatchMs = callMs,
+                RepresentativePayloadSizeBytes = representativePayloadSizeBytes,
+                LastDegradation = baseline,
+                WorstDegradation = baseline,
+                ScenarioLogFile = logFile
+            };
+            var summaryLine = await writer.WriteScenarioSummaryAsync(
+                scenario, result.TotalElapsedSeconds, callMs, representativePayloadSizeBytes,
+                result.LastDegradation, result.WorstDegradation, result)
+                .ConfigureAwait(false);
+            Output.WriteLine(summaryLine);
+            Output.WriteLine($"Mongo batch scenario log: {logFile}");
+            return result;
         }
     }
 }
