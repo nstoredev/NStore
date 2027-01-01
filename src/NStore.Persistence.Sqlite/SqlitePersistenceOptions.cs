@@ -19,7 +19,7 @@ namespace NStore.Persistence.Sqlite
 
         protected virtual string GetCreateTableSql()
         {
-            return $@"CREATE TABLE [{StreamsTableName}](
+            return $@"CREATE TABLE IF NOT EXISTS [{StreamsTableName}](
                 [Position] INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
                 [PartitionId] NVARCHAR(255) NOT NULL,
                 [Index] BIGINT NOT NULL,
@@ -28,8 +28,8 @@ namespace NStore.Persistence.Sqlite
                 [Payload] BLOB
             );
 
-            CREATE UNIQUE INDEX IX_{StreamsTableName}_OPID on {StreamsTableName} (PartitionId, OperationId);
-            CREATE UNIQUE INDEX IX_{StreamsTableName}_IDX on {StreamsTableName} (PartitionId, [Index]);
+            CREATE UNIQUE INDEX IF NOT EXISTS IX_{StreamsTableName}_OPID on {StreamsTableName} (PartitionId, OperationId);
+            CREATE UNIQUE INDEX IF NOT EXISTS IX_{StreamsTableName}_IDX on {StreamsTableName} (PartitionId, [Index]);
 ";
         }
 
