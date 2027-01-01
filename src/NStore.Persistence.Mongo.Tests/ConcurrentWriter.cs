@@ -6,7 +6,7 @@ using NStore.Persistence.Mongo;
 
 namespace NStore.Persistence.Tests;
 
-public static class ConcurrentWriter
+internal static class ConcurrentWriter
 {
     public const int DuplicateIndex = 2;
     public const string StreamId = "shared-stream";
