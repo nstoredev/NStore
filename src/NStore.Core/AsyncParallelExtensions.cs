@@ -38,8 +38,17 @@ namespace NStore.Core
 
             void CancelOnFailure(Exception error)
             {
-                if (Interlocked.CompareExchange(ref firstException, error, null) == null)
+                if (Interlocked.CompareExchange(ref firstException, error, null) != null)
+                    return;
+
+                try
+                {
                     cts.Cancel();
+                }
+                catch (AggregateException)
+                {
+                    // A cancellation callback must not mask the failure that stopped the workers.
+                }
             }
 
             try

@@ -8,8 +8,10 @@ namespace NStore.Core.Tests
 {
     public class AsyncParallelExtensionsTests
     {
-        [Fact]
-        public async Task foreach_async_should_cancel_and_drain_workers_when_enumeration_fails()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task foreach_async_should_cancel_and_drain_workers_when_enumeration_fails(bool throwOnCancellation)
         {
             var failure = new InvalidOperationException("enumeration failed");
             var timeout = TimeSpan.FromSeconds(5);
@@ -27,6 +29,9 @@ namespace NStore.Core.Tests
 
             var execution = AsyncParallelExtensions.ForEachAsync(Items(), 2, async (_, token) =>
             {
+                using var registration = throwOnCancellation
+                    ? token.Register(() => throw new InvalidOperationException("cancellation callback failed"))
+                    : default;
                 started.Set();
                 try
                 {
