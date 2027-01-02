@@ -72,13 +72,10 @@ namespace NStore.Core.Snapshots
         /// <item><description>Returns a dictionary mapping partition IDs to their snapshots.</description></item>
         /// </list>
         /// <para>
-        /// <strong>Concurrency:</strong> All snapshot retrievals execute concurrently. The actual parallelism
-        /// depends on the ThreadPool and the underlying store's ability to handle concurrent requests.
-        /// </para>
-        /// <para>
-        /// <strong>Error Handling:</strong> If an individual read fails, it is treated as if
-        /// no snapshot exists for that partition (best-effort semantics). Only cancellation
-        /// exceptions are propagated. Partial results are returned for successful retrievals.
+        /// At most <see cref="Environment.ProcessorCount"/> reads run concurrently.
+        /// If a read is cancelled, the other active reads receive a cancellation request.
+        /// The returned task waits for all active reads to finish before propagating cancellation.
+        /// Other failures are logged and the affected partitions are omitted from the result.
         /// </para>
         /// </remarks>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="snapshotPartitionIds"/> is null.</exception>
@@ -127,24 +124,17 @@ namespace NStore.Core.Snapshots
         /// Queues multiple snapshots for background persistence using best-effort semantics.
         /// </summary>
         /// <param name="snapshots">Dictionary mapping partition IDs to their snapshot information.</param>
-        /// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
-        /// <returns>A completed task once valid snapshots have been queued, or immediately if there are none.
-        /// Writes may still be pending. Await <see cref="DisposeAsync"/> at shutdown to drain the queue.</returns>
+        /// <param name="cancellationToken">Checked before queueing. Cancellation does not stop accepted writes.</param>
+        /// <returns>A completed task once valid snapshots are queued, or immediately if there are none.</returns>
         /// <remarks>
         /// <para>
-        /// <strong>Implementation Details:</strong>
+        /// The queue copies the dictionary entries but retains each <see cref="SnapshotInfo.Payload"/> by reference.
+        /// Supply an immutable payload or an independent copy of the state at the recorded version.
+        /// Mutating that state after this task completes can change what the worker writes.
         /// </para>
-        /// <list type="number">
-        /// <item><description>Filters out null or empty snapshots and enqueues them for background processing.</description></item>
-        /// <item><description>The background worker calls <see cref="ISnapshotStore.AddAsync"/> for each snapshot in parallel.</description></item>
-        /// <item><description>Ignores individual failures (best-effort semantics).</description></item>
-        /// <item><description>Does not throw exceptions for snapshot save failures.</description></item>
-        /// </list>
         /// <para>
-        /// <strong>Best-Effort Rationale:</strong> Snapshot persistence is an optimization to avoid
-        /// rebuilding state from events. If a snapshot fails to save, the system remains functional
-        /// as it can rebuild from the event stream. This approach prioritizes system availability
-        /// over snapshot consistency.
+        /// Null or empty snapshots are skipped. The worker logs failures per partition.
+        /// Await <see cref="DisposeAsync"/> at shutdown to finish all queued write attempts.
         /// </para>
         /// </remarks>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="snapshots"/> is null.</exception>
@@ -174,7 +164,8 @@ namespace NStore.Core.Snapshots
 
         /// <summary>
         /// Stops accepting writes and waits for all queued write attempts to finish.
-        /// Concurrent calls await the same drain.
+        /// Concurrent callers wait for the same operation. Await outstanding reads separately
+        /// before releasing the underlying store.
         /// </summary>
         public ValueTask DisposeAsync()
         {

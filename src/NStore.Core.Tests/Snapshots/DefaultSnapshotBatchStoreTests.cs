@@ -342,11 +342,11 @@ namespace NStore.Core.Tests.Snapshots
                     await persisted.AddAsync(id, value, token);
                 });
 
-            var batchStore = new DefaultSnapshotBatchStore(blockingStore.Object);
+            await using var batchStore = new DefaultSnapshotBatchStore(blockingStore.Object);
             const string id = "Order-1";
             var snapshot = new SnapshotInfo(id, 5, "payload", "v1");
-            Task firstDrain = null;
-            Task secondDrain = null;
+            Task firstDrain;
+            Task secondDrain;
             try
             {
                 var enqueue = batchStore.AddManyAsync(new Dictionary<string, SnapshotInfo> { [id] = snapshot }, CancellationToken.None);
@@ -362,10 +362,9 @@ namespace NStore.Core.Tests.Snapshots
             finally
             {
                 releaseWrite.SetResult(true);
-                await Task.WhenAll(firstDrain ?? batchStore.DisposeAsync().AsTask(), secondDrain ?? Task.CompletedTask)
-                    .WaitAsync(TimeSpan.FromSeconds(5));
             }
 
+            await Task.WhenAll(firstDrain, secondDrain).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Same(snapshot, await persisted.GetLastAsync(id, CancellationToken.None));
         }
 

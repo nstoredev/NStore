@@ -11,6 +11,8 @@ namespace NStore.Core.Tests.Snapshots
 {
     public class SnapshotBatchCancellationTests
     {
+        private static readonly string[] PartitionIds = { "first", "second" };
+
         [TwoProcessorFact(Timeout = 10000)]
         public async Task add_many_should_finish_an_active_write_when_another_write_times_out()
         {
@@ -111,7 +113,7 @@ namespace NStore.Core.Tests.Snapshots
                 Assert.False(caller.IsCancellationRequested);
         }
 
-        [Fact]
+        [Fact(Timeout = 10000)]
         public async Task get_many_should_cancel_the_other_partition_token_when_a_read_cancels()
         {
             using var caller = new CancellationTokenSource();
@@ -133,7 +135,7 @@ namespace NStore.Core.Tests.Snapshots
             await using var batch = new DefaultSnapshotBatchStore(store.Object);
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                batch.GetManyAsync(new[] { "first", "second" }, caller.Token));
+                batch.GetManyAsync(PartitionIds, caller.Token));
 
             Assert.True((await otherPartitionToken.Task).IsCancellationRequested);
             Assert.False(caller.IsCancellationRequested);
