@@ -52,6 +52,39 @@ Full source at [src/NStore.Quickstart/Program.cs](src/NStore.Quickstart/Program.
 
 ---
 
+## Keeping queued snapshots consistent
+
+`DefaultSnapshotBatchStore` queues writes by reference. After `SaveManyAsync` returns,
+adding another book to a cart can change the snapshot for the **previous** version,
+even if you never save that second change ([#193](https://github.com/nstoredev/NStore/issues/193)).
+
+If you reuse an aggregate with mutable state, implement `ISnapshottable.GetSnapshot()`
+on the derived aggregate. Copy the state before handing it to the queue. The database
+write still runs in the background.
+
+```csharp
+// In CartState, copy both the dictionary and each mutable line.
+public CartState Copy()
+{
+    var copy = new CartState();
+    foreach (var pair in Lines)
+        copy.Lines.Add(pair.Key, new Line { Quantity = pair.Value.Quantity });
+
+    return copy;
+}
+
+// In Cart : Aggregate<CartState>, ISnapshottable
+SnapshotInfo ISnapshottable.GetSnapshot() =>
+    new SnapshotInfo(Id, Version, State.Copy(), StateSignature);
+```
+
+The [executable cart example](src/NStore.Domain.Tests/QueuedSnapshotTests.cs) pauses the
+write and checks that restoring the snapshot gives the same quantity as replaying the events.
+
+With `InMemoryPersistence`, also configure `InMemoryPersistenceOptions.CloneFunc` to
+deep-copy snapshots on storage and retrieval. Otherwise a restored aggregate can
+change the stored object. A provider-side copy alone can happen too late to protect a queued write.
+
 ## Learn
 
 The source comes with a [Sample App](https://github.com/ProximoSrl/NStore/tree/develop/src/NStore.Sample) to illustrate some basic stuff you can do.

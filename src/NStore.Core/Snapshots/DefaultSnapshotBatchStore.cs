@@ -36,8 +36,7 @@ namespace NStore.Core.Snapshots
         private readonly object _lifecycleLock = new object();
         private readonly Task _queueProcessor;
 
-        private bool _isDisposing;
-        private bool _isDisposed;
+        private Task _disposeTask;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="DefaultSnapshotBatchStore"/> class.
@@ -73,13 +72,10 @@ namespace NStore.Core.Snapshots
         /// <item><description>Returns a dictionary mapping partition IDs to their snapshots.</description></item>
         /// </list>
         /// <para>
-        /// <strong>Concurrency:</strong> All snapshot retrievals execute concurrently. The actual parallelism
-        /// depends on the ThreadPool and the underlying store's ability to handle concurrent requests.
-        /// </para>
-        /// <para>
-        /// <strong>Error Handling:</strong> If an individual read fails, it is treated as if
-        /// no snapshot exists for that partition (best-effort semantics). Only cancellation
-        /// exceptions are propagated. Partial results are returned for successful retrievals.
+        /// At most <see cref="Environment.ProcessorCount"/> reads run concurrently.
+        /// If a read is cancelled, the other active reads receive a cancellation request.
+        /// The returned task waits for all active reads to finish before propagating cancellation.
+        /// Other failures are logged and the affected partitions are omitted from the result.
         /// </para>
         /// </remarks>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="snapshotPartitionIds"/> is null.</exception>
@@ -128,26 +124,22 @@ namespace NStore.Core.Snapshots
         /// Queues multiple snapshots for background persistence using best-effort semantics.
         /// </summary>
         /// <param name="snapshots">Dictionary mapping partition IDs to their snapshot information.</param>
-        /// <param name="cancellationToken">Cancellation token to cancel the operation.</param>
-        /// <returns>A task representing the asynchronous operation.</returns>
+        /// <param name="cancellationToken">Checked before queueing. Cancellation does not stop accepted writes.</param>
+        /// <returns>A completed task once valid snapshots are queued, or immediately if there are none.</returns>
         /// <remarks>
         /// <para>
-        /// <strong>Implementation Details:</strong>
+        /// The queue copies the dictionary entries but retains each <see cref="SnapshotInfo.Payload"/> by reference.
+        /// Supply an immutable payload or an independent copy of the state at the recorded version.
+        /// Mutating that state after this task completes can change what the worker writes.
         /// </para>
-        /// <list type="number">
-        /// <item><description>Filters out null or empty snapshots and enqueues them for background processing.</description></item>
-        /// <item><description>Executes <see cref="ISnapshotStore.AddAsync"/> for each snapshot in parallel.</description></item>
-        /// <item><description>Ignores individual failures (best-effort semantics).</description></item>
-        /// <item><description>Does not throw exceptions for snapshot save failures.</description></item>
-        /// </list>
         /// <para>
-        /// <strong>Best-Effort Rationale:</strong> Snapshot persistence is an optimization to avoid
-        /// rebuilding state from events. If a snapshot fails to save, the system remains functional
-        /// as it can rebuild from the event stream. This approach prioritizes system availability
-        /// over snapshot consistency.
+        /// Null or empty snapshots are skipped. The worker logs failures per partition.
+        /// Await <see cref="DisposeAsync"/> at shutdown to finish all queued write attempts.
         /// </para>
         /// </remarks>
         /// <exception cref="ArgumentNullException">Thrown when <paramref name="snapshots"/> is null.</exception>
+        /// <exception cref="OperationCanceledException">Thrown if cancellation is requested before queueing.</exception>
+        /// <exception cref="ObjectDisposedException">Thrown when submitting valid snapshots after disposal has started.</exception>
         public Task AddManyAsync(
             IReadOnlyDictionary<string, SnapshotInfo> snapshots,
             CancellationToken cancellationToken)
@@ -170,21 +162,29 @@ namespace NStore.Core.Snapshots
             return Task.CompletedTask;
         }
 
-        public async ValueTask DisposeAsync()
+        /// <summary>
+        /// Stops accepting writes and waits for all queued write attempts to finish.
+        /// Concurrent callers wait for the same operation. Await outstanding reads separately
+        /// before releasing the underlying store.
+        /// </summary>
+        public ValueTask DisposeAsync()
         {
             GC.SuppressFinalize(this);
 
             lock (_lifecycleLock)
             {
-                if (_isDisposed || _isDisposing)
+                if (_disposeTask == null)
                 {
-                    return;
+                    _pendingSnapshotSignal.Release();
+                    _disposeTask = DrainAndDisposeAsync();
                 }
 
-                _isDisposing = true;
-                _pendingSnapshotSignal.Release();
+                return new ValueTask(_disposeTask);
             }
+        }
 
+        private async Task DrainAndDisposeAsync()
+        {
             try
             {
                 await _queueProcessor.ConfigureAwait(false);
@@ -195,11 +195,7 @@ namespace NStore.Core.Snapshots
             }
             finally
             {
-                lock (_lifecycleLock)
-                {
-                    _isDisposed = true;
-                    _pendingSnapshotSignal.Dispose();
-                }
+                _pendingSnapshotSignal.Dispose();
             }
         }
 
@@ -213,7 +209,7 @@ namespace NStore.Core.Snapshots
                 {
                     try
                     {
-                        await PersistSnapshotsAsync(queuedSnapshots, CancellationToken.None).ConfigureAwait(false);
+                        await PersistSnapshotsAsync(queuedSnapshots).ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
@@ -224,7 +220,7 @@ namespace NStore.Core.Snapshots
 
                 lock (_lifecycleLock)
                 {
-                    if (_isDisposing && _pendingSnapshotWrites.IsEmpty)
+                    if (_disposeTask != null && _pendingSnapshotWrites.IsEmpty)
                     {
                         return;
                     }
@@ -247,41 +243,30 @@ namespace NStore.Core.Snapshots
             return validSnapshots;
         }
 
-        private async Task PersistSnapshotsAsync(
-            IReadOnlyDictionary<string, SnapshotInfo> snapshots,
-            CancellationToken cancellationToken)
+        private Task PersistSnapshotsAsync(IReadOnlyDictionary<string, SnapshotInfo> snapshots)
         {
-            if (snapshots.Count == 0)
-            {
-                return;
-            }
-
+            // Accepted batches are non-empty and drain independently of the caller's token.
             var dop = Math.Min(Environment.ProcessorCount, snapshots.Count);
-
-            await ForEachAsync(dop, snapshots, async (snapshot, ct) =>
+            return ForEachAsync(dop, snapshots, async (snapshot, ct) =>
             {
                 try
                 {
                     await _snapshotStore.AddAsync(snapshot.Key, snapshot.Value, ct).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
                 catch (Exception ex)
                 {
-                    // Best-effort: silently ignore failures
+                    // Store-local timeouts are best-effort failures for this partition.
                     _logger.LogError($"AddAsync failed for partition {snapshot.Key}. Exception: {ex.Message}.\n{ex}");
                 }
-            }, cancellationToken).ConfigureAwait(false);
+            }, CancellationToken.None);
         }
 
         private void ThrowIfDisposedOrDisposing()
         {
 #if NET8_0_OR_GREATER
-            ObjectDisposedException.ThrowIf(_isDisposed || _isDisposing, this);
+            ObjectDisposedException.ThrowIf(_disposeTask != null, this);
 #else
-            if (_isDisposed || _isDisposing)
+            if (_disposeTask != null)
             {
                 throw new ObjectDisposedException(nameof(DefaultSnapshotBatchStore));
             }
@@ -299,7 +284,7 @@ namespace NStore.Core.Snapshots
             {
                 MaxDegreeOfParallelism = maxDegreeOfParallelism,
                 CancellationToken = cancellationToken
-            }, async (item, ct) => await body(item, cancellationToken));   
+            }, (item, ct) => new ValueTask(body(item, ct)));
 #else
             return AsyncParallelExtensions.ForEachAsync(source, maxDegreeOfParallelism, body, cancellationToken);
 #endif
