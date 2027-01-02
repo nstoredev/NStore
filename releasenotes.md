@@ -33,6 +33,8 @@
 - If a snapshot read is cancelled, `DefaultSnapshotBatchStore.GetManyAsync` signals cancellation to the other partitions and waits for active reads to finish.
 - `DefaultSnapshotBatchStore.AddManyAsync` completes when the snapshots are queued. Await `DisposeAsync()` to drain accepted writes. Concurrent disposal calls wait for the same drain. Snapshot writes remain best effort. A timeout in one partition no longer cancels other writes.
 
+**Known limitation ([#193](https://github.com/nstoredev/NStore/issues/193)).** The default queue retains payloads by reference. Reusing an aggregate after `SaveManyAsync` can put unsaved changes in a snapshot of the previous version. For mutable state, implement `ISnapshottable.GetSnapshot()` on the derived aggregate and copy all mutable objects before queueing. With `InMemoryPersistence`, also use `CloneFunc` to isolate stored snapshots from restored aggregates. This release adds no automatic copying.
+
 ### Build and tests
 
 Docker and CI tests use the Azure SQL Database container. The test suite also exercises the `netstandard2.0` parallel fallback. The upstream release workflow uses NuGet trusted publishing.
