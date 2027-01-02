@@ -6,52 +6,39 @@ using NStore.Core.Persistence;
 
 namespace NStore.Domain
 {
-    /// <summary>
-    /// Batch repository for efficient multi-aggregate operations.
-    /// Enables loading and saving multiple aggregates in a single batch operation.
-    /// </summary>
+    /// <summary>Loads and saves batches of aggregates within a scoped unit of work.</summary>
+    /// <remarks>
+    /// Each instance tracks one aggregate per ID. The repository is not thread-safe.
+    /// Overlapping reads, saves and calls to <see cref="Clear"/> on the same instance
+    /// throw <see cref="InvalidOperationException"/>.
+    /// </remarks>
     public interface IBatchRepository
     {
-        /// <summary>
-        /// Loads multiple aggregates of the same type by their IDs.
-        /// Uses batch snapshot reading and multi-partition event reading for optimal performance.
-        /// </summary>
-        /// <typeparam name="T">The aggregate type</typeparam>
-        /// <param name="ids">Collection of aggregate IDs to load</param>
-        /// <param name="cancellationToken">Cancellation token</param>
-        /// <returns>Dictionary mapping aggregate IDs to loaded aggregates. Only successfully loaded aggregates are included.</returns>
+        /// <summary>Returns tracked instances and loads only the missing IDs.</summary>
+        /// <remarks>New instances enter tracking only after the entire read succeeds.</remarks>
         Task<IReadOnlyDictionary<string, T>> GetManyByIdAsync<T>(
             IReadOnlyCollection<string> ids,
             CancellationToken cancellationToken = default
         ) where T : IAggregate, IEventSourcedAggregate;
 
-        /// <summary>
-        /// Saves multiple aggregates in a single batch operation and returns a `BatchSaveResult` describing per-aggregate outcomes.
-        /// Does NOT throw exception for concurrency conflicts; check the returned result.
-        /// Automatically retries on position conflicts (duplicate global IDs).
-        /// 
+        /// <summary>Saves a batch and reports the outcome of each aggregate, including concurrency conflicts.</summary>
+        /// <remarks>
         /// <para>
-        /// <strong>Important tracking behavior:</strong> If an aggregate fails to save (e.g. concurrency conflict), 
-        /// it is automatically <strong>removed</strong> from the repository's internal tracking cache.
-        /// This prevents stale state from being reused. 
+        /// A batch can commit partially. If the provider throws, the repository applies confirmed writes
+        /// and evicts unconfirmed ones before propagating the exception. Reload failed aggregates with
+        /// <see cref="GetManyByIdAsync{T}"/> before retrying. Other tracked instances can be reused.
         /// </para>
-        /// <para>
-        /// <strong>To retry:</strong> You should call <see cref="Clear"/> and reload the aggregates, 
-        /// or instantiate a new repository instance. Do not try to reuse the same failed aggregate instances.
-        /// </para>
-        /// </summary>
-        /// <param name="aggregates">Collection of aggregates to save</param>
-        /// <param name="operationId">Operation ID for idempotency, it can be null, where using null means
-        /// that the repository will generate unique operation id. Usually I'm expecting this value to be passed
-        /// from the external code, because probably all the update of all the aggregate will be written on the
-        /// very same operation id for a full idempotency: e.g., the caller calls an API, a transport error arises, he/she can
-        /// request the same batch of operation with the same id for full idempotency.</param>
-        /// <param name="headers">Optional action to add headers to changesets</param>
-        /// <param name="parallelBatchAppendOptions">
-        /// Optional options to enable split/parallel append for this save call only.
-        /// When null, SaveManyAsync uses a single AppendBatchAsync call.
-        /// </param>
-        /// <param name="cancellationToken">Cancellation token</param>
+        /// <para>Snapshot creation and storage failures do not change the result of committed writes.</para>
+        /// </remarks>
+        /// <param name="aggregates">Aggregates with distinct IDs.</param>
+        /// <param name="operationId">Reuse the same ID when retrying a batch. Passing null generates a new ID per write.</param>
+        /// <param name="headers">Optional callback that sets headers on each changeset to be written.</param>
+        /// <param name="parallelBatchAppendOptions">Split writes only when multiple writers and batches are needed.</param>
+        /// <param name="cancellationToken">Token for cancelling outstanding work.</param>
+        /// <exception cref="ArgumentException">The input contains duplicate aggregate IDs.</exception>
+        /// <exception cref="RepositoryMismatchException">
+        /// Another instance with the same ID is tracked, or an existing aggregate was loaded elsewhere.
+        /// </exception>
         Task<BatchSaveResult> SaveManyAsync(
             IReadOnlyList<IAggregate> aggregates,
             string operationId,
@@ -59,10 +46,7 @@ namespace NStore.Domain
             ParallelBatchAppendOptions parallelBatchAppendOptions = null,
             CancellationToken cancellationToken = default);
 
-        /// <summary>
-        /// Clears all internal tracking state.
-        /// Useful after concurrency exceptions to reload aggregates for retry.
-        /// </summary>
+        /// <summary>Discards all tracked instances so the next read reloads them from storage.</summary>
         void Clear();
     }
 }
