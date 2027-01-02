@@ -98,10 +98,13 @@ namespace NStore.Core.Snapshots
         /// correctness. The system can always rebuild state from the event stream if a snapshot is missing.
         /// </para>
         /// <para>
-        /// <strong>Deferred Execution:</strong> Implementations may buffer snapshot writes asynchronously
-        /// for throughput reasons. Callers should dispose the batch store (via <see cref="IAsyncDisposable.DisposeAsync"/>)
-        /// to flush any pending snapshot writes before shutdown. Implementations that write immediately should
-        /// still provide a no-op dispose implementation.
+        /// A buffered store can still be writing after this task completes. For example,
+        /// <see cref="DefaultSnapshotBatchStore"/> retains each <see cref="SnapshotInfo.Payload"/> by reference.
+        /// Supply an immutable payload or copy all mutable state, including nested objects,
+        /// before submitting a snapshot. Later changes can otherwise appear under the saved version.
+        /// </para>
+        /// <para>
+        /// Await <see cref="IAsyncDisposable.DisposeAsync"/> at shutdown to drain buffered writes.
         /// </para>
         /// <para>
         /// <strong>Performance:</strong> Implementations may execute writes in parallel or use batch
@@ -112,8 +115,8 @@ namespace NStore.Core.Snapshots
         /// <code>
         /// var snapshots = new Dictionary&lt;string, SnapshotInfo&gt;
         /// {
-        ///     { "Order-123", new SnapshotInfo("Order-123", 5, orderState, "v1") },
-        ///     { "Order-456", new SnapshotInfo("Order-456", 10, orderState2, "v1") }
+        ///     { "Order-123", new SnapshotInfo("Order-123", 5, "Shipped", "v1") },
+        ///     { "Order-456", new SnapshotInfo("Order-456", 10, "Delivered", "v1") }
         /// };
         /// await batchStore.AddManyAsync(snapshots, cancellationToken);
         /// // The owner awaits DisposeAsync at shutdown to drain any buffered writes.
